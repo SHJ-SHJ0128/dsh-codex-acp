@@ -9,8 +9,20 @@ import type {
   PreparedAdapterCall,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm';
+import {
+  AgentTeamsMcpBridge,
+  filterAgentTeamsTools,
+  MCP_BRIDGE_SERVER_NAME,
+  type ParkedToolCall,
+} from '../bridge/agent-teams-mcp-bridge.js';
 import { AcpClient, type AcpPermissionRequest, type AcpPermissionResponse } from '../runtime/acp-client.js';
-import { collectProcessTreeEvidence, probeCodexBinary, probeExecutable, type BinaryProbeResult, type ProcessTreeEvidence } from '../runtime/binary-probe.js';
+import {
+  collectProcessTreeEvidence,
+  probeCodexBinary,
+  probeExecutable,
+  type BinaryProbeResult,
+  type ProcessTreeEvidence,
+} from '../runtime/binary-probe.js';
 import { buildSanitizedEnv, redactSensitiveText } from '../runtime/redact.js';
 import type { CodexAcpPluginConfig } from '../settings.js';
 import {
@@ -20,7 +32,11 @@ import {
   type AcpSessionSetupPayload,
   type DiscoveredCatalog,
 } from './catalog.js';
-import { FailClosedPermissionHandler } from './permission.js';
+import {
+  DshApprovalPermissionHandler,
+  type DshApprovalServiceLike,
+  type PermissionContextInfo,
+} from './permission.js';
 import { SessionStore } from './session-store.js';
 
 export interface CodexAcpDiagnostics {
@@ -32,13 +48,48 @@ export interface CodexAcpDiagnostics {
   agentInfo?: { name?: string; version?: string };
   quota: { available: boolean; data?: unknown; reason?: string };
   activeSessions: number;
-  recentPermissionDecisions: ReturnType<FailClosedPermissionHandler['recentDecisions']['slice']>;
+  sessions: Array<{
+    dshSessionId: string;
+    acpSessionIdRedacted: string;
+    model: string;
+    syncedMessageCount: number;
+    broken: boolean;
+    inFlight: boolean;
+  }>;
+  recentPermissionDecisions: ReturnType<DshApprovalPermissionHandler['recentDecisions']['slice']>;
 }
 
-interface ActiveTurnCollector {
+export interface CodexAcpAdapterHostHooks {
+  getApprovalService?: () => DshApprovalServiceLike | undefined;
+  resolveAgent?: (dshSessionId: string) => { readonly id: string } | undefined;
+  resolveCwd?: (dshSessionId: string) => string | undefined;
+  resolveMemberLabel?: (dshSessionId: string) => string | undefined;
+}
+
+interface ActiveTurnState {
   acpSessionId: string;
-  pushChunk: (chunk: StreamChunk) => void;
-  onActivity: () => void;
+  dshSessionId: string;
+  cwd: string;
+  signal?: AbortSignal;
+  queue: StreamChunk[];
+  notifyQueue: (() => void) | null;
+  openBlockIndex: number | null;
+  openBlockType: 'text' | 'reasoning' | null;
+  openBlockText: string;
+  nextBlockIndex: number;
+  lastActivityAt: number;
+  turnDone: boolean;
+  turnError: Error | null;
+  aborted: boolean;
+  pausedForToolCall: boolean;
+  promptPromise: Promise<void>;
+  inactivityTimer: NodeJS.Timeout;
+  cleanup: () => void;
+}
+
+function redactSessionId(id: string): string {
+  if (id.length <= 10) return `${id.slice(0, 3)}***`;
+  return `${id.slice(0, 6)}...${id.slice(-4)}`;
 }
 
 function extractTextFromMessage(msg: Message): string {
@@ -87,15 +138,33 @@ export class CodexAcpAdapter {
     reason: 'Not queried yet',
   };
   private readonly sessionStore = new SessionStore();
-  private readonly permissionHandler = new FailClosedPermissionHandler();
-  private readonly turnCollectors = new Map<string, ActiveTurnCollector>();
+  private readonly mcpBridge = new AgentTeamsMcpBridge();
+  private readonly activeTurns = new Map<string, ActiveTurnState>();
+  private readonly permissionHandler: DshApprovalPermissionHandler;
   private disposed = false;
 
   constructor(
     private readonly getConfig: () => CodexAcpPluginConfig,
     private readonly onLog?: (level: 'info' | 'warn', message: string) => void,
     private readonly clientFactory?: (opts: ConstructorParameters<typeof AcpClient>[0]) => AcpClient,
-  ) {}
+    private readonly hostHooks: CodexAcpAdapterHostHooks = {},
+  ) {
+    this.permissionHandler = new DshApprovalPermissionHandler({
+      getApprovalService: () => this.hostHooks.getApprovalService?.(),
+      getTurnContext: (acpSessionId): PermissionContextInfo | undefined => {
+        const turn = this.activeTurns.get(acpSessionId);
+        if (!turn) return undefined;
+        return {
+          dshSessionId: turn.dshSessionId,
+          cwd: turn.cwd,
+          agent: this.hostHooks.resolveAgent?.(turn.dshSessionId),
+          memberLabel: this.hostHooks.resolveMemberLabel?.(turn.dshSessionId),
+          signal: turn.signal,
+        };
+      },
+      getTimeoutMs: () => this.getConfig().approvalTimeoutMs,
+    });
+  }
 
   providerInfo(provider: string): LlmProviderInfo {
     return {
@@ -128,9 +197,14 @@ export class CodexAcpAdapter {
     return this.ensureCatalog();
   }
 
+  getAcpSessionId(dshSessionId: string): string | undefined {
+    return this.sessionStore.get(dshSessionId)?.acpSessionId;
+  }
+
   async getDiagnostics(): Promise<CodexAcpDiagnostics> {
     const pid = this.client?.pid;
     const processTree = pid && this.client?.isAlive ? await collectProcessTreeEvidence(pid) : undefined;
+    const list = this.sessionStore.list();
     return {
       connected: Boolean(this.client?.isAlive),
       ...(pid !== undefined ? { acpPid: pid } : {}),
@@ -139,7 +213,15 @@ export class CodexAcpAdapter {
       ...(processTree ? { processTree } : {}),
       ...(this.agentInfo ? { agentInfo: this.agentInfo } : {}),
       quota: this.latestQuota,
-      activeSessions: this.sessionStore.list().length,
+      activeSessions: list.length,
+      sessions: list.map((s) => ({
+        dshSessionId: s.dshSessionId,
+        acpSessionIdRedacted: redactSessionId(s.acpSessionId),
+        model: s.model,
+        syncedMessageCount: s.syncedMessageCount,
+        broken: s.broken,
+        inFlight: s.inFlight,
+      })),
       recentPermissionDecisions: this.permissionHandler.recentDecisions.slice(-10),
     };
   }
@@ -153,6 +235,15 @@ export class CodexAcpAdapter {
     const dshSessionId = options.sessionId ?? `ephemeral-${randomUUID()}`;
     const existing = this.sessionStore.get(dshSessionId);
 
+    // Check if this stream() call is resuming an in-flight ACP turn with parked AgentTeams tool results
+    if (existing && this.mcpBridge.hasParkedCalls(dshSessionId)) {
+      const turn = this.activeTurns.get(existing.acpSessionId);
+      if (turn) {
+        yield* this.resumeParkedTurn(turn, options);
+        return;
+      }
+    }
+
     if (existing?.inFlight) {
       throw new Error(`Concurrent turn rejected for DSH session "${dshSessionId}"`);
     }
@@ -164,16 +255,30 @@ export class CodexAcpAdapter {
 
     await this.ensureConnected();
     const client = this.client!;
+    const cwd = this.hostHooks.resolveCwd?.(dshSessionId) ?? process.cwd();
+    const agentTeamsTools = filterAgentTeamsTools(options.tools);
 
     let mapping = existing;
     if (!mapping || options.messages.length < mapping.syncedMessageCount) {
-      // Create a fresh ACP session
+      const mcpServers: Array<Record<string, unknown>> = [];
+      if (agentTeamsTools.length > 0) {
+        const endpoint = await this.mcpBridge.registerScope(dshSessionId, agentTeamsTools, (call) => {
+          const turn = this.activeTurns.get(mapping!.acpSessionId);
+          if (turn) {
+            this.handleParkedToolCall(turn, call);
+          }
+        });
+        mcpServers.push({
+          type: 'http',
+          name: MCP_BRIDGE_SERVER_NAME,
+          url: endpoint.url,
+          headers: endpoint.headers,
+        });
+      }
+
       const setup = await client.request<AcpSessionSetupPayload & { sessionId: string }>(
         'session/new',
-        {
-          cwd: process.cwd(),
-          mcpServers: [],
-        },
+        { cwd, mcpServers },
         { timeoutMs: config.handshakeTimeoutMs, signal: options.signal },
       );
       if (!setup?.sessionId) {
@@ -190,10 +295,17 @@ export class CodexAcpAdapter {
       };
       this.sessionStore.set(mapping);
 
-      // Apply requested model and reasoning effort via session/set_config_option
       await this.applySessionConfig(client, mapping, options.model, options.reasoningEffort, config.requestTimeoutMs, options.signal);
     } else {
       mapping.inFlight = true;
+      if (agentTeamsTools.length > 0) {
+        await this.mcpBridge.registerScope(dshSessionId, agentTeamsTools, (call) => {
+          const turn = this.activeTurns.get(mapping!.acpSessionId);
+          if (turn) {
+            this.handleParkedToolCall(turn, call);
+          }
+        });
+      }
       if (mapping.model !== options.model || mapping.reasoningEffort !== options.reasoningEffort) {
         await this.applySessionConfig(client, mapping, options.model, options.reasoningEffort, config.requestTimeoutMs, options.signal);
       }
@@ -206,158 +318,208 @@ export class CodexAcpAdapter {
       return;
     }
 
-    const queue: StreamChunk[] = [];
-    let notifyQueue: (() => void) | null = null;
-    let openBlockIndex: number | null = null;
-    let openBlockType: 'text' | 'reasoning' | null = null;
-    let openBlockText = '';
-    let nextBlockIndex = 0;
+    const turn = this.createTurnState(client, mapping.acpSessionId, dshSessionId, cwd, promptParts, config.promptTimeoutMs, options.signal);
+    this.activeTurns.set(mapping.acpSessionId, turn);
 
-    const pushChunk = (chunk: StreamChunk) => {
-      queue.push(chunk);
-      const wake = notifyQueue;
-      notifyQueue = null;
-      wake?.();
+    yield* this.consumeTurn(turn, mapping, options.messages.length);
+  }
+
+  private createTurnState(
+    client: AcpClient,
+    acpSessionId: string,
+    dshSessionId: string,
+    cwd: string,
+    promptParts: Array<{ type: 'text'; text: string }>,
+    promptTimeoutMs: number,
+    signal?: AbortSignal,
+  ): ActiveTurnState {
+    const turn: ActiveTurnState = {
+      acpSessionId,
+      dshSessionId,
+      cwd,
+      signal,
+      queue: [],
+      notifyQueue: null,
+      openBlockIndex: null,
+      openBlockType: null,
+      openBlockText: '',
+      nextBlockIndex: 0,
+      lastActivityAt: Date.now(),
+      turnDone: false,
+      turnError: null,
+      aborted: false,
+      pausedForToolCall: false,
+      promptPromise: Promise.resolve(),
+      inactivityTimer: undefined as unknown as NodeJS.Timeout,
+      cleanup: () => {},
     };
 
-    const closeOpenBlock = () => {
-      if (openBlockIndex !== null && openBlockType !== null) {
-        const block: ContentBlock = { type: openBlockType, text: openBlockText };
-        pushChunk({ type: 'block-end', index: openBlockIndex, block });
-        openBlockIndex = null;
-        openBlockType = null;
-        openBlockText = '';
-      }
+    const wake = () => {
+      const fn = turn.notifyQueue;
+      turn.notifyQueue = null;
+      fn?.();
     };
-
-    let lastActivityAt = Date.now();
-    this.turnCollectors.set(mapping.acpSessionId, {
-      acpSessionId: mapping.acpSessionId,
-      onActivity: () => {
-        lastActivityAt = Date.now();
-      },
-      pushChunk: (chunk) => {
-        if (chunk.type === 'text-delta') {
-          if (openBlockType !== 'text') {
-            closeOpenBlock();
-            openBlockIndex = nextBlockIndex++;
-            openBlockType = 'text';
-            openBlockText = '';
-            pushChunk({ type: 'block-start', index: openBlockIndex, blockType: 'text' });
-          }
-          openBlockText += chunk.text;
-          pushChunk({ type: 'text-delta', index: openBlockIndex!, text: chunk.text });
-        } else if (chunk.type === 'reasoning-delta') {
-          if (openBlockType !== 'reasoning') {
-            closeOpenBlock();
-            openBlockIndex = nextBlockIndex++;
-            openBlockType = 'reasoning';
-            openBlockText = '';
-            pushChunk({ type: 'block-start', index: openBlockIndex, blockType: 'reasoning' });
-          }
-          openBlockText += chunk.text;
-          pushChunk({ type: 'reasoning-delta', index: openBlockIndex!, text: chunk.text });
-        } else {
-          pushChunk(chunk);
-        }
-      },
-    });
-
-    let turnDone = false;
-    let turnError: Error | null = null;
-    let aborted = false;
 
     const onAbort = () => {
-      aborted = true;
-      client.notify('session/cancel', { sessionId: mapping!.acpSessionId });
-      const wake = notifyQueue;
-      notifyQueue = null;
-      wake?.();
+      turn.aborted = true;
+      client.notify('session/cancel', { sessionId: acpSessionId });
+      this.mcpBridge.clearScope(dshSessionId, 'Turn aborted');
+      wake();
     };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
 
-    const inactivityTimer = setInterval(() => {
-      if (Date.now() - lastActivityAt > config.promptTimeoutMs) {
-        turnError = new Error(`Codex ACP prompt timed out after ${config.promptTimeoutMs}ms of inactivity`);
-        client.notify('session/cancel', { sessionId: mapping!.acpSessionId });
-        turnDone = true;
-        const wake = notifyQueue;
-        notifyQueue = null;
-        wake?.();
+    turn.inactivityTimer = setInterval(() => {
+      if (turn.pausedForToolCall) return;
+      if (Date.now() - turn.lastActivityAt > promptTimeoutMs) {
+        turn.turnError = new Error(`Codex ACP prompt timed out after ${promptTimeoutMs}ms of inactivity`);
+        client.notify('session/cancel', { sessionId: acpSessionId });
+        turn.turnDone = true;
+        wake();
       }
     }, 1000);
 
-    const promptPromise = client
+    turn.cleanup = () => {
+      clearInterval(turn.inactivityTimer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    turn.promptPromise = client
       .request<{ stopReason?: string }>(
         'session/prompt',
-        {
-          sessionId: mapping.acpSessionId,
-          prompt: promptParts,
-        },
-        { timeoutMs: config.promptTimeoutMs + 10_000 },
+        { sessionId: acpSessionId, prompt: promptParts },
+        { timeoutMs: promptTimeoutMs + 10_000 },
       )
       .then((res) => {
-        if (res?.stopReason === 'cancelled') {
-          aborted = true;
-        }
-        turnDone = true;
+        if (res?.stopReason === 'cancelled') turn.aborted = true;
+        turn.turnDone = true;
       })
       .catch((err) => {
-        turnError = err instanceof Error ? err : new Error(String(err));
-        if (!aborted) {
-          this.sessionStore.markBroken(dshSessionId, turnError.message);
+        turn.turnError = err instanceof Error ? err : new Error(String(err));
+        if (!turn.aborted) {
+          this.sessionStore.markBroken(dshSessionId, turn.turnError.message);
         }
-        turnDone = true;
+        turn.turnDone = true;
       })
       .finally(() => {
-        const wake = notifyQueue;
-        notifyQueue = null;
-        wake?.();
+        wake();
       });
 
+    return turn;
+  }
+
+  private pushTurnChunk(turn: ActiveTurnState, chunk: StreamChunk): void {
+    turn.queue.push(chunk);
+    const fn = turn.notifyQueue;
+    turn.notifyQueue = null;
+    fn?.();
+  }
+
+  private closeOpenBlock(turn: ActiveTurnState): void {
+    if (turn.openBlockIndex !== null && turn.openBlockType !== null) {
+      const block: ContentBlock = { type: turn.openBlockType, text: turn.openBlockText };
+      this.pushTurnChunk(turn, { type: 'block-end', index: turn.openBlockIndex, block });
+      turn.openBlockIndex = null;
+      turn.openBlockType = null;
+      turn.openBlockText = '';
+    }
+  }
+
+  private handleParkedToolCall(turn: ActiveTurnState, call: ParkedToolCall): void {
+    turn.lastActivityAt = Date.now();
+    this.closeOpenBlock(turn);
+    const idx = turn.nextBlockIndex++;
+    this.pushTurnChunk(turn, { type: 'block-start', index: idx, blockType: 'tool-call' });
+    this.pushTurnChunk(turn, {
+      type: 'tool-call-delta',
+      index: idx,
+      id: call.callId,
+      name: call.toolName,
+      argumentsDelta: call.argumentsJson,
+    });
+    this.pushTurnChunk(turn, {
+      type: 'block-end',
+      index: idx,
+      block: { type: 'tool-call', id: call.callId, name: call.toolName, arguments: call.argumentsJson },
+    });
+    turn.pausedForToolCall = true;
+    const fn = turn.notifyQueue;
+    turn.notifyQueue = null;
+    fn?.();
+  }
+
+  private async *resumeParkedTurn(turn: ActiveTurnState, options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const mapping = this.sessionStore.get(turn.dshSessionId)!;
+    const delta = options.messages.slice(mapping.syncedMessageCount);
+    for (const msg of delta) {
+      if (msg.role === 'tool' && msg.toolCallId) {
+        const resultText = extractTextFromMessage(msg);
+        this.mcpBridge.resolveToolResult(turn.dshSessionId, msg.toolCallId, resultText, msg.isError === true);
+      }
+    }
+    turn.pausedForToolCall = false;
+    turn.lastActivityAt = Date.now();
+    yield* this.consumeTurn(turn, mapping, options.messages.length);
+  }
+
+  private async *consumeTurn(
+    turn: ActiveTurnState,
+    mapping: { syncedMessageCount: number; inFlight: boolean },
+    messageCount: number,
+  ): AsyncIterable<StreamChunk> {
     try {
-      while (!turnDone || queue.length > 0) {
-        if (queue.length > 0) {
-          yield queue.shift()!;
+      while (!turn.turnDone || turn.queue.length > 0) {
+        if (turn.queue.length > 0) {
+          yield turn.queue.shift()!;
           continue;
         }
-        if (aborted) break;
+        if (turn.pausedForToolCall) {
+          mapping.syncedMessageCount = messageCount;
+          yield { type: 'finish', reason: 'tool-calls' };
+          return;
+        }
+        if (turn.aborted) break;
         await new Promise<void>((resolve) => {
-          notifyQueue = resolve;
+          turn.notifyQueue = resolve;
         });
       }
 
-      await promptPromise;
-      closeOpenBlock();
-      while (queue.length > 0) {
-        yield queue.shift()!;
+      await turn.promptPromise;
+      this.closeOpenBlock(turn);
+      while (turn.queue.length > 0) {
+        yield turn.queue.shift()!;
       }
 
-      if (aborted) {
+      if (turn.aborted) {
         mapping.inFlight = false;
+        this.activeTurns.delete(turn.acpSessionId);
+        turn.cleanup();
         yield { type: 'finish', reason: 'aborted' };
         return;
       }
-      if (turnError) {
-        throw turnError;
+      if (turn.turnError) {
+        throw turn.turnError;
       }
 
-      mapping.syncedMessageCount = options.messages.length;
+      mapping.syncedMessageCount = messageCount;
       mapping.inFlight = false;
+      this.activeTurns.delete(turn.acpSessionId);
+      turn.cleanup();
       yield { type: 'finish', reason: 'stop' };
-    } finally {
-      clearInterval(inactivityTimer);
-      options.signal?.removeEventListener('abort', onAbort);
-      this.turnCollectors.delete(mapping.acpSessionId);
-      if (mapping.inFlight) {
-        mapping.inFlight = false;
-      }
+    } catch (err) {
+      mapping.inFlight = false;
+      this.activeTurns.delete(turn.acpSessionId);
+      turn.cleanup();
+      throw err;
     }
   }
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.turnCollectors.clear();
+    for (const turn of this.activeTurns.values()) {
+      turn.cleanup();
+    }
+    this.activeTurns.clear();
+    await this.mcpBridge.dispose();
     if (this.client) {
       await this.client.dispose();
       this.client = null;
@@ -489,9 +651,9 @@ export class CodexAcpAdapter {
   private handleSessionUpdate(params: Record<string, unknown>): void {
     const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined;
     if (!sessionId) return;
-    const collector = this.turnCollectors.get(sessionId);
-    if (!collector) return;
-    collector.onActivity();
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) return;
+    turn.lastActivityAt = Date.now();
 
     const update = (params.update && typeof params.update === 'object' ? params.update : {}) as Record<string, unknown>;
     const kind = update.sessionUpdate;
@@ -500,13 +662,29 @@ export class CodexAcpAdapter {
       | undefined;
 
     if (kind === 'agent_message_chunk' && content?.type === 'text' && typeof content.text === 'string') {
-      collector.pushChunk({ type: 'text-delta', index: 0, text: content.text });
+      if (turn.openBlockType !== 'text') {
+        this.closeOpenBlock(turn);
+        turn.openBlockIndex = turn.nextBlockIndex++;
+        turn.openBlockType = 'text';
+        turn.openBlockText = '';
+        this.pushTurnChunk(turn, { type: 'block-start', index: turn.openBlockIndex, blockType: 'text' });
+      }
+      turn.openBlockText += content.text;
+      this.pushTurnChunk(turn, { type: 'text-delta', index: turn.openBlockIndex!, text: content.text });
     } else if (kind === 'agent_thought_chunk' && content?.type === 'text' && typeof content.text === 'string') {
-      collector.pushChunk({ type: 'reasoning-delta', index: 0, text: content.text });
+      if (turn.openBlockType !== 'reasoning') {
+        this.closeOpenBlock(turn);
+        turn.openBlockIndex = turn.nextBlockIndex++;
+        turn.openBlockType = 'reasoning';
+        turn.openBlockText = '';
+        this.pushTurnChunk(turn, { type: 'block-start', index: turn.openBlockIndex, blockType: 'reasoning' });
+      }
+      turn.openBlockText += content.text;
+      this.pushTurnChunk(turn, { type: 'reasoning-delta', index: turn.openBlockIndex!, text: content.text });
     } else if (kind === 'usage_update' || kind === 'token_usage') {
       const inputTokens = typeof update.inputTokens === 'number' ? update.inputTokens : 0;
       const outputTokens = typeof update.outputTokens === 'number' ? update.outputTokens : 0;
-      collector.pushChunk({
+      this.pushTurnChunk(turn, {
         type: 'usage',
         usage: { inputTokens, outputTokens },
       });
