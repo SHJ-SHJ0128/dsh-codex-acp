@@ -46,15 +46,21 @@ export function apply(ctx: Context, rawConfig: Partial<CodexAcpPluginConfig> = {
         return agents?.get?.(dshSessionId);
       },
       resolveCwd: (dshSessionId) => {
-        const agents = ctx.get<{ get?: (id: string) => { readonly id: string } | undefined }>('agents');
-        const workingDirectory = ctx.get<{ get?: (agent: { readonly id: string }) => string | undefined }>('workingDirectory');
-        const agent = agents?.get?.(dshSessionId);
-        if (agent && workingDirectory?.get) {
-          const wd = workingDirectory.get(agent);
-          if (wd) return wd;
-        }
         const sessions = ctx.get<{ get?: (id: string) => { header?: { cwd?: string } } | undefined }>('sessions');
-        return sessions?.get?.(dshSessionId)?.header?.cwd;
+        const workingDirectory = ctx.get<{
+          get?: (session: { header?: { cwd?: string } }) => string | undefined;
+          defaultDirectory?: string;
+        }>('workingDirectory');
+        const session = dshSessionId ? sessions?.get?.(dshSessionId) : undefined;
+        if (session && workingDirectory?.get) {
+          try {
+            const wd = workingDirectory.get(session);
+            if (wd) return wd;
+          } catch {
+            // fall back to session header cwd below
+          }
+        }
+        return session?.header?.cwd ?? workingDirectory?.defaultDirectory;
       },
       resolveMemberLabel: (dshSessionId) => {
         const subagents = ctx.get<{

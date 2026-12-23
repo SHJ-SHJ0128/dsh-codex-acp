@@ -51,7 +51,7 @@ interface PendingRpc {
   method: string;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
-  timer: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
 }
 
 export class AcpRpcError extends Error {
@@ -154,11 +154,11 @@ export class AcpClient {
         }
       };
 
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
         this.pending.delete(id);
         cleanup();
         reject(new Error(`ACP request "${method}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      }, timeoutMs) : undefined;
 
       if (opts?.signal) {
         onAbort = () => {

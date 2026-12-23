@@ -35,6 +35,7 @@ import {
 import {
   DshApprovalPermissionHandler,
   type DshApprovalServiceLike,
+  type ObservedMcpToolCall,
   type PermissionContextInfo,
 } from './permission.js';
 import { SessionStore } from './session-store.js';
@@ -82,8 +83,12 @@ interface ActiveTurnState {
   turnError: Error | null;
   aborted: boolean;
   pausedForToolCall: boolean;
+  bridgeAllowedTools: Set<string>;
+  observedMcpToolCalls: Map<string, ObservedMcpToolCall>;
   promptPromise: Promise<void>;
   inactivityTimer: NodeJS.Timeout;
+  bindSignal: (signal?: AbortSignal) => void;
+  fail: (err: Error) => void;
   cleanup: () => void;
 }
 
@@ -155,11 +160,15 @@ export class CodexAcpAdapter {
         const turn = this.activeTurns.get(acpSessionId);
         if (!turn) return undefined;
         return {
+          acpSessionId: turn.acpSessionId,
           dshSessionId: turn.dshSessionId,
           cwd: turn.cwd,
+          aborted: turn.aborted,
           agent: this.hostHooks.resolveAgent?.(turn.dshSessionId),
           memberLabel: this.hostHooks.resolveMemberLabel?.(turn.dshSessionId),
           signal: turn.signal,
+          bridgeAllowedTools: turn.bridgeAllowedTools,
+          getObservedMcpToolCall: (toolCallId) => turn.observedMcpToolCalls.get(toolCallId),
         };
       },
       getTimeoutMs: () => this.getConfig().approvalTimeoutMs,
@@ -253,6 +262,11 @@ export class CodexAcpAdapter {
       );
     }
 
+    if (options.signal?.aborted) {
+      yield { type: 'finish', reason: 'aborted' };
+      return;
+    }
+
     await this.ensureConnected();
     const client = this.client!;
     const cwd = this.hostHooks.resolveCwd?.(dshSessionId) ?? process.cwd();
@@ -318,8 +332,17 @@ export class CodexAcpAdapter {
       return;
     }
 
-    const turn = this.createTurnState(client, mapping.acpSessionId, dshSessionId, cwd, promptParts, config.promptTimeoutMs, options.signal);
+    const turn = this.createTurnState(
+      client,
+      mapping.acpSessionId,
+      dshSessionId,
+      cwd,
+      promptParts,
+      config.promptTimeoutMs,
+      agentTeamsTools.map((t) => t.name),
+    );
     this.activeTurns.set(mapping.acpSessionId, turn);
+    turn.bindSignal(options.signal);
 
     yield* this.consumeTurn(turn, mapping, options.messages.length);
   }
@@ -331,13 +354,13 @@ export class CodexAcpAdapter {
     cwd: string,
     promptParts: Array<{ type: 'text'; text: string }>,
     promptTimeoutMs: number,
-    signal?: AbortSignal,
+    bridgeAllowedToolNames: readonly string[],
   ): ActiveTurnState {
     const turn: ActiveTurnState = {
       acpSessionId,
       dshSessionId,
       cwd,
-      signal,
+      signal: undefined,
       queue: [],
       notifyQueue: null,
       openBlockIndex: null,
@@ -349,8 +372,12 @@ export class CodexAcpAdapter {
       turnError: null,
       aborted: false,
       pausedForToolCall: false,
+      bridgeAllowedTools: new Set(bridgeAllowedToolNames),
+      observedMcpToolCalls: new Map(),
       promptPromise: Promise.resolve(),
       inactivityTimer: undefined as unknown as NodeJS.Timeout,
+      bindSignal: () => {},
+      fail: () => {},
       cleanup: () => {},
     };
 
@@ -360,47 +387,78 @@ export class CodexAcpAdapter {
       fn?.();
     };
 
+    const rpcAbort = new AbortController();
+    let cancelTimer: NodeJS.Timeout | undefined;
     const onAbort = () => {
+      if (turn.aborted || turn.turnDone) return;
       turn.aborted = true;
       client.notify('session/cancel', { sessionId: acpSessionId });
-      this.mcpBridge.clearScope(dshSessionId, 'Turn aborted');
+      this.mcpBridge.rejectParkedCalls(dshSessionId, 'Turn aborted');
+      cancelTimer = setTimeout(() => {
+        this.sessionStore.markBroken(dshSessionId, 'ACP did not acknowledge cancellation');
+        rpcAbort.abort();
+      }, this.getConfig().cancelGraceMs);
       wake();
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
+    turn.bindSignal = (signal) => {
+      turn.signal?.removeEventListener('abort', onAbort);
+      turn.signal = signal;
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+    };
+
+    turn.fail = (err) => {
+      turn.turnError = err;
+      this.sessionStore.markBroken(dshSessionId, err.message);
+      client.notify('session/cancel', { sessionId: acpSessionId });
+      this.mcpBridge.rejectParkedCalls(dshSessionId, err.message);
+      rpcAbort.abort();
+      turn.turnDone = true;
+      wake();
+    };
 
     turn.inactivityTimer = setInterval(() => {
-      if (turn.pausedForToolCall) return;
       if (Date.now() - turn.lastActivityAt > promptTimeoutMs) {
-        turn.turnError = new Error(`Codex ACP prompt timed out after ${promptTimeoutMs}ms of inactivity`);
-        client.notify('session/cancel', { sessionId: acpSessionId });
-        turn.turnDone = true;
-        wake();
+        const phase = turn.pausedForToolCall ? 'waiting for a tool result' : 'of inactivity';
+        turn.fail(new Error(`Codex ACP prompt timed out after ${promptTimeoutMs}ms ${phase}`));
       }
     }, 1000);
 
     turn.cleanup = () => {
       clearInterval(turn.inactivityTimer);
-      signal?.removeEventListener('abort', onAbort);
+      clearTimeout(cancelTimer);
+      turn.signal?.removeEventListener('abort', onAbort);
     };
 
     turn.promptPromise = client
       .request<{ stopReason?: string }>(
         'session/prompt',
         { sessionId: acpSessionId, prompt: promptParts },
-        { timeoutMs: promptTimeoutMs + 10_000 },
+        // The inactivity and parked-turn timer above bounds this request.
+        { timeoutMs: 0, signal: rpcAbort.signal },
       )
       .then((res) => {
         if (res?.stopReason === 'cancelled') turn.aborted = true;
         turn.turnDone = true;
       })
       .catch((err) => {
-        turn.turnError = err instanceof Error ? err : new Error(String(err));
+        turn.turnError ??= err instanceof Error ? err : new Error(String(err));
         if (!turn.aborted) {
           this.sessionStore.markBroken(dshSessionId, turn.turnError.message);
         }
         turn.turnDone = true;
       })
       .finally(() => {
+        if (turn.pausedForToolCall) {
+          if (!turn.aborted && !turn.turnError) {
+            turn.turnError = new Error('ACP turn ended before the parked tool call was resolved');
+            this.sessionStore.markBroken(dshSessionId, turn.turnError.message);
+          }
+          this.mcpBridge.rejectParkedCalls(dshSessionId, turn.turnError?.message ?? 'Turn aborted');
+          this.sessionStore.markInFlight(dshSessionId, false);
+          this.activeTurns.delete(acpSessionId);
+          turn.cleanup();
+        }
         wake();
       });
 
@@ -449,11 +507,29 @@ export class CodexAcpAdapter {
 
   private async *resumeParkedTurn(turn: ActiveTurnState, options: GenerateOptions): AsyncIterable<StreamChunk> {
     const mapping = this.sessionStore.get(turn.dshSessionId)!;
+    turn.bindSignal(options.signal);
+    if (turn.aborted) {
+      turn.pausedForToolCall = false;
+      yield* this.consumeTurn(turn, mapping, options.messages.length);
+      return;
+    }
     const delta = options.messages.slice(mapping.syncedMessageCount);
-    for (const msg of delta) {
-      if (msg.role === 'tool' && msg.toolCallId) {
-        const resultText = extractTextFromMessage(msg);
-        this.mcpBridge.resolveToolResult(turn.dshSessionId, msg.toolCallId, resultText, msg.isError === true);
+    const results = delta.filter((msg) => msg.role === 'tool');
+    const parkedIds = this.mcpBridge.parkedCallIds(turn.dshSessionId);
+    const resultIds = results.map((msg) => msg.toolCallId);
+    if (results.length !== parkedIds.length || new Set(resultIds).size !== parkedIds.length ||
+        resultIds.some((id) => !id || !parkedIds.includes(id))) {
+      turn.pausedForToolCall = false;
+      turn.fail(new Error('Tool results do not match the parked ACP tool calls'));
+      yield* this.consumeTurn(turn, mapping, options.messages.length);
+      return;
+    }
+    for (const msg of results) {
+      if (!this.mcpBridge.resolveToolResult(turn.dshSessionId, msg.toolCallId!, extractTextFromMessage(msg), msg.isError === true)) {
+        turn.pausedForToolCall = false;
+        turn.fail(new Error('A parked ACP tool call could not be resolved'));
+        yield* this.consumeTurn(turn, mapping, options.messages.length);
+        return;
       }
     }
     turn.pausedForToolCall = false;
@@ -688,6 +764,18 @@ export class CodexAcpAdapter {
         type: 'usage',
         usage: { inputTokens, outputTokens },
       });
+    } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : undefined;
+      const rawInput =
+        (update.rawInput && typeof update.rawInput === 'object' ? update.rawInput : undefined) ??
+        (update.input && typeof update.input === 'object' ? update.input : undefined);
+      const rec = rawInput as Record<string, unknown> | undefined;
+      if (toolCallId && rec && typeof rec.server === 'string' && typeof rec.tool === 'string') {
+        turn.observedMcpToolCalls.set(toolCallId, {
+          server: rec.server,
+          tool: rec.tool,
+        });
+      }
     }
   }
 }

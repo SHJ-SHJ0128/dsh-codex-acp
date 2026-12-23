@@ -108,6 +108,7 @@ describe('DshApprovalPermissionHandler', () => {
         },
       }),
       getTurnContext: () => ({
+        acpSessionId: 'acp-sess-1',
         dshSessionId: 'dsh-member-1',
         cwd: '/private/tmp/test-ws',
         agent: { id: 'dsh-member-1' },
@@ -126,7 +127,7 @@ describe('DshApprovalPermissionHandler', () => {
   it('maps rejected and unavailable to reject_once (fail-closed)', async () => {
     const rejectedHandler = new DshApprovalPermissionHandler({
       getApprovalService: () => ({ async request() { return 'rejected'; } }),
-      getTurnContext: () => ({ dshSessionId: 'm1', cwd: '/tmp', agent: { id: 'm1' } }),
+      getTurnContext: () => ({ acpSessionId: 'acp-sess-1', dshSessionId: 'm1', cwd: '/tmp', agent: { id: 'm1' } }),
     });
     expect(await rejectedHandler.handle(sampleReq)).toEqual({
       outcome: { outcome: 'selected', optionId: 'reject-once-1' },
@@ -134,7 +135,7 @@ describe('DshApprovalPermissionHandler', () => {
 
     const unavailableHandler = new DshApprovalPermissionHandler({
       getApprovalService: () => ({ async request() { return 'unavailable'; } }),
-      getTurnContext: () => ({ dshSessionId: 'm1', cwd: '/tmp', agent: { id: 'm1' } }),
+      getTurnContext: () => ({ acpSessionId: 'acp-sess-1', dshSessionId: 'm1', cwd: '/tmp', agent: { id: 'm1' } }),
     });
     expect(await unavailableHandler.handle(sampleReq)).toEqual({
       outcome: { outcome: 'selected', optionId: 'reject-once-1' },
@@ -151,7 +152,7 @@ describe('DshApprovalPermissionHandler', () => {
           });
         },
       }),
-      getTurnContext: () => ({ dshSessionId: 'm1', cwd: '/tmp', agent: { id: 'm1' } }),
+      getTurnContext: () => ({ acpSessionId: 'acp-sess-1', dshSessionId: 'm1', cwd: '/tmp', agent: { id: 'm1' } }),
     });
 
     const res = await timeoutHandler.handle(sampleReq);
@@ -163,9 +164,115 @@ describe('DshApprovalPermissionHandler', () => {
     const handler = new DshApprovalPermissionHandler({
       getTimeoutMs: () => 20,
       getApprovalService: () => ({ request: () => new Promise(() => {}) }),
-      getTurnContext: () => ({ dshSessionId: 'm1', cwd: '/tmp', agent: { id: 'm1' } }),
+      getTurnContext: () => ({ acpSessionId: 'acp-sess-1', dshSessionId: 'm1', cwd: '/tmp', agent: { id: 'm1' } }),
     });
     expect(await handler.handle(sampleReq)).toEqual({ outcome: { outcome: 'cancelled' } });
     expect(handler.recentDecisions[0].reason).toContain('timed out');
+  });
+
+  it('unblocks verified dsh_agent_teams coordination tool handoffs without relaxing native tools', async () => {
+    const handler = new DshApprovalPermissionHandler({
+      // Even when DSH interactive approval is unavailable/never, verified bridge handoffs proceed to DSH agentLoop
+      getApprovalService: () => ({ async request() { return 'rejected'; } }),
+      getTurnContext: () => ({
+        acpSessionId: 'acp-sess-1',
+        dshSessionId: 'm1',
+        cwd: '/tmp',
+        agent: { id: 'm1' },
+        bridgeAllowedTools: new Set(['agent_teams_claim_task', 'agent_teams_send_message']),
+        getObservedMcpToolCall: (id) =>
+          id === 'mcp-call-1' ? { server: 'dsh_agent_teams', tool: 'agent_teams_claim_task' } : undefined,
+      }),
+    });
+
+    const res = await handler.handle({
+      sessionId: 'acp-sess-1',
+      toolCall: { toolCallId: 'mcp-call-1', kind: 'execute' },
+      _meta: { is_mcp_tool_approval: true },
+      options: [
+        { optionId: 'allow-once', kind: 'allow_once' },
+        { optionId: 'cancel', kind: 'reject_once' },
+      ],
+    });
+    expect(res).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-once' } });
+    expect(handler.recentDecisions[0].decision).toBe('bridge-handoff-allowed-once');
+  });
+
+  it('rejects spoofed tool names, wrong server, non-allowlisted tools, cross-session, and aborted turns', async () => {
+    const ac = new AbortController();
+    const baseCtx = {
+      acpSessionId: 'acp-sess-1',
+      dshSessionId: 'm1',
+      cwd: '/tmp',
+      agent: { id: 'm1' },
+      signal: ac.signal,
+      bridgeAllowedTools: new Set(['agent_teams_claim_task']),
+      getObservedMcpToolCall: (id: string) => {
+        if (id === 'evil-server') return { server: 'evil_mcp', tool: 'agent_teams_claim_task' };
+        if (id === 'non-allowlist') return { server: 'dsh_agent_teams', tool: 'bash' };
+        if (id === 'valid-call') return { server: 'dsh_agent_teams', tool: 'agent_teams_claim_task' };
+        return undefined;
+      },
+    };
+
+    const handler = new DshApprovalPermissionHandler({
+      getApprovalService: () => ({ async request() { return 'rejected'; } }),
+      getTurnContext: () => baseCtx,
+    });
+
+    const opts = [
+      { optionId: 'allow-once', kind: 'allow_once' },
+      { optionId: 'reject-once', kind: 'reject_once' },
+    ];
+
+    // 1. Spoofed name without _meta.is_mcp_tool_approval
+    expect(
+      await handler.handle({
+        sessionId: 'acp-sess-1',
+        toolCall: { toolCallId: 'valid-call', name: 'agent_teams_claim_task', title: 'dsh_agent_teams: agent_teams_claim_task', kind: 'execute' },
+        options: opts,
+      }),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+
+    // 2. Wrong MCP server name
+    expect(
+      await handler.handle({
+        sessionId: 'acp-sess-1',
+        toolCall: { toolCallId: 'evil-server', kind: 'execute' },
+        _meta: { is_mcp_tool_approval: true },
+        options: opts,
+      }),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+
+    // 3. Non-allowlisted tool
+    expect(
+      await handler.handle({
+        sessionId: 'acp-sess-1',
+        toolCall: { toolCallId: 'non-allowlist', kind: 'execute' },
+        _meta: { is_mcp_tool_approval: true },
+        options: opts,
+      }),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+
+    // 4. Cross-session request
+    expect(
+      await handler.handle({
+        sessionId: 'other-acp-sess',
+        toolCall: { toolCallId: 'valid-call', kind: 'execute' },
+        _meta: { is_mcp_tool_approval: true },
+        options: opts,
+      }),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+
+    // 5. Aborted turn
+    ac.abort();
+    expect(
+      await handler.handle({
+        sessionId: 'acp-sess-1',
+        toolCall: { toolCallId: 'valid-call', kind: 'execute' },
+        _meta: { is_mcp_tool_approval: true },
+        options: opts,
+      }),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
   });
 });

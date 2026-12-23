@@ -48,7 +48,7 @@ rl.on('line', (line) => {
 
   if (method === 'session/new') {
     const sessionId = `mock-sess-${nextSess++}`;
-    sessions.set(sessionId, { prompts: [], cancelled: false });
+    sessions.set(sessionId, { prompts: [], cancelled: false, mcp: params?.mcpServers?.[0] });
     send({
       jsonrpc: '2.0',
       id,
@@ -93,7 +93,10 @@ rl.on('line', (line) => {
 
   if (method === 'session/cancel') {
     const st = sessions.get(params?.sessionId);
-    if (st) st.cancelled = true;
+    if (st) {
+      st.cancelled = true;
+      st.mcpAbort?.abort();
+    }
     return;
   }
 
@@ -102,6 +105,42 @@ rl.on('line', (line) => {
     const st = sessions.get(sessionId);
     const text = params.prompt?.[0]?.text ?? '';
     st?.prompts.push(text);
+    if (st) st.cancelled = false;
+
+    if (text.includes('TRIGGER_MCP')) {
+      const mcpAbort = new AbortController();
+      st.mcpAbort = mcpAbort;
+      const headers = Object.fromEntries(st.mcp.headers.map(({ name, value }) => [name, value]));
+      fetch(st.mcp.url, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+          name: 'send_message', arguments: { agent: 'lead', message: 'hello' },
+        } }),
+        signal: mcpAbort.signal,
+      }).then(async (res) => {
+        if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
+        const body = await res.json();
+        if (text.includes('TRIGGER_MCP_IGNORE_CANCEL')) return;
+        if (text.includes('TRIGGER_MCP_WAIT')) {
+          const timer = setInterval(() => {
+            if (st.cancelled) {
+              clearInterval(timer);
+              send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+            }
+          }, 20);
+          return;
+        }
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `mcp:${body.result.content[0].text}` },
+        } } });
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      }).catch((err) => {
+        if (st.cancelled) send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+        else send({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message } });
+      });
+      return;
+    }
 
     if (text.includes('TRIGGER_PERM')) {
       const permId = 9001;
@@ -138,6 +177,9 @@ rl.on('line', (line) => {
     }
 
     if (text.includes('TRIGGER_HANG')) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'prompt-started' },
+      } } });
       const timer = setInterval(() => {
         if (st?.cancelled) {
           clearInterval(timer);

@@ -1,3 +1,4 @@
+import { AGENT_TEAMS_COORDINATION_TOOL_ALLOWLIST, MCP_BRIDGE_SERVER_NAME } from '../bridge/agent-teams-mcp-bridge.js';
 import type { AcpPermissionRequest, AcpPermissionResponse } from '../runtime/acp-client.js';
 import { redactSensitiveText } from '../runtime/redact.js';
 
@@ -13,12 +14,21 @@ export interface DshApprovalServiceLike {
   }): Promise<DshApprovalOutcome>;
 }
 
+export interface ObservedMcpToolCall {
+  server: string;
+  tool: string;
+}
+
 export interface PermissionContextInfo {
+  acpSessionId: string;
   dshSessionId: string;
   cwd: string;
+  aborted?: boolean;
   agent?: { readonly id: string };
   memberLabel?: string;
   signal?: AbortSignal;
+  bridgeAllowedTools?: ReadonlySet<string>;
+  getObservedMcpToolCall?: (toolCallId: string) => ObservedMcpToolCall | undefined;
 }
 
 export interface PermissionDecisionRecord {
@@ -28,7 +38,7 @@ export interface PermissionDecisionRecord {
   toolName: string;
   toolKind: string;
   target?: string;
-  decision: 'allowed-once' | 'rejected' | 'cancelled';
+  decision: 'allowed-once' | 'bridge-handoff-allowed-once' | 'rejected' | 'cancelled';
   reason: string;
 }
 
@@ -73,10 +83,62 @@ function pickRejectResponse(request: AcpPermissionRequest): AcpPermissionRespons
   return { outcome: { outcome: 'cancelled' } };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+/**
+ * Verifies whether a `session/request_permission` is a genuine, active-turn
+ * handoff for our own `dsh_agent_teams` MCP coordination bridge (which DSH's
+ * `agentLoop` executes once under DSH's own policies).
+ *
+ * Requires ALL 6 conditions to hold; never relies on spoofable tool names alone.
+ */
+export function verifyBridgeMcpHandoff(
+  request: AcpPermissionRequest,
+  turnCtx: PermissionContextInfo | undefined,
+): { verified: true; tool: string; allowOnceOptionId: string } | { verified: false } {
+  if (!turnCtx || turnCtx.aborted || turnCtx.signal?.aborted) {
+    return { verified: false };
+  }
+  if (request.sessionId !== turnCtx.acpSessionId) {
+    return { verified: false };
+  }
+  if (!turnCtx.bridgeAllowedTools || turnCtx.bridgeAllowedTools.size === 0) {
+    return { verified: false };
+  }
+  if (!isRecord(request._meta) || request._meta.is_mcp_tool_approval !== true) {
+    return { verified: false };
+  }
+  const toolCallId = request.toolCall?.toolCallId;
+  if (typeof toolCallId !== 'string' || !toolCallId) {
+    return { verified: false };
+  }
+  const observed = turnCtx.getObservedMcpToolCall?.(toolCallId);
+  if (!observed || observed.server !== MCP_BRIDGE_SERVER_NAME) {
+    return { verified: false };
+  }
+  if (
+    !AGENT_TEAMS_COORDINATION_TOOL_ALLOWLIST.has(observed.tool) ||
+    !turnCtx.bridgeAllowedTools.has(observed.tool)
+  ) {
+    return { verified: false };
+  }
+  const allowOnceOpt = request.options?.find((opt) => opt.kind === 'allow_once');
+  if (!allowOnceOpt) {
+    return { verified: false };
+  }
+  return { verified: true, tool: observed.tool, allowOnceOptionId: allowOnceOpt.optionId };
+}
+
 /**
  * Bridges Codex ACP `session/request_permission` to DSH `ctx.approval.request`.
  * Always fails closed (reject/cancel) when approval is unavailable, timed out,
- * cancelled, or rejected. Never silently approves.
+ * cancelled, or rejected. Never silently approves native tools.
+ *
+ * Exception: verified `dsh_agent_teams` MCP coordination tool handoffs are
+ * unblocked with `allow_once` at the ACP transport layer so DSH's own
+ * `agentLoop` can perform the authoritative policy check and single execution.
  */
 export class DshApprovalPermissionHandler {
   private readonly records: PermissionDecisionRecord[] = [];
@@ -88,6 +150,22 @@ export class DshApprovalPermissionHandler {
     const toolKind = request.toolCall?.kind ?? 'unknown';
     const target = extractTargetSummary(request);
     const turnCtx = this.options.getTurnContext?.(request.sessionId);
+
+    const bridgeHandoff = verifyBridgeMcpHandoff(request, turnCtx);
+    if (bridgeHandoff.verified) {
+      this.record({
+        timestamp: Date.now(),
+        acpSessionId: request.sessionId,
+        dshSessionId: turnCtx!.dshSessionId,
+        toolName: bridgeHandoff.tool,
+        toolKind,
+        target,
+        decision: 'bridge-handoff-allowed-once',
+        reason: `Verified ${MCP_BRIDGE_SERVER_NAME} coordination tool handoff to DSH agentLoop`,
+      });
+      return { outcome: { outcome: 'selected', optionId: bridgeHandoff.allowOnceOptionId } };
+    }
+
     const approval = this.options.getApprovalService?.();
 
     if (!approval || !turnCtx?.agent) {
@@ -131,7 +209,6 @@ export class DshApprovalPermissionHandler {
 
     const onTurnAbort = () => ac.abort();
     turnCtx.signal?.addEventListener('abort', onTurnAbort, { once: true });
-    if (turnCtx.signal?.aborted) ac.abort();
 
     const memberDesc = turnCtx.memberLabel ? `${turnCtx.memberLabel} (${turnCtx.dshSessionId})` : turnCtx.dshSessionId;
     const targetDesc = target ?? '(unspecified)';
@@ -139,21 +216,34 @@ export class DshApprovalPermissionHandler {
     const zhReason = `Codex ACP 成员: ${memberDesc} | 操作: ${toolName} (${toolKind}) | 目标: ${targetDesc} | 工作区: ${turnCtx.cwd} | 请求权限: 允许一次`;
 
     try {
-      const outcome = await Promise.race([
-        approval.request({
-          agent: turnCtx.agent,
-          toolName: `codex_acp:${toolName}`,
-          reason: enReason,
-          displayReason: { en: enReason, zh: zhReason },
-          signal: ac.signal,
-        }),
-        new Promise<DshApprovalOutcome>((resolve) => {
-          if (ac.signal.aborted) resolve('cancelled');
-          else ac.signal.addEventListener('abort', () => resolve('cancelled'), { once: true });
-        }),
-      ]);
+      const outcome = await new Promise<DshApprovalOutcome>((resolve, reject) => {
+        const onAbort = () => resolve('cancelled');
+        if (ac.signal.aborted) {
+          resolve('cancelled');
+          return;
+        }
+        ac.signal.addEventListener('abort', onAbort, { once: true });
+        approval
+          .request({
+            agent: turnCtx.agent!,
+            toolName: `codex_acp:${toolName}`,
+            reason: enReason,
+            displayReason: { en: enReason, zh: zhReason },
+            signal: ac.signal,
+          })
+          .then(
+            (res) => {
+              ac.signal.removeEventListener('abort', onAbort);
+              resolve(res);
+            },
+            (err) => {
+              ac.signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+      });
 
-      if (outcome === 'allowed-once' && !ac.signal.aborted) {
+      if (outcome === 'allowed-once') {
         this.record({
           timestamp: Date.now(),
           acpSessionId: request.sessionId,

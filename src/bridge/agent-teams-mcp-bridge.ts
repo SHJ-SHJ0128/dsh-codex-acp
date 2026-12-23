@@ -137,13 +137,21 @@ export class AgentTeamsMcpBridge {
     return Boolean(scope && scope.parked.size > 0);
   }
 
+  parkedCallIds(dshSessionId: string): string[] {
+    return [...(this.scopes.get(dshSessionId)?.parked.keys() ?? [])];
+  }
+
+  rejectParkedCalls(dshSessionId: string, reason: string): void {
+    const scope = this.scopes.get(dshSessionId);
+    if (!scope) return;
+    for (const parked of scope.parked.values()) parked.reject(new Error(reason));
+    scope.parked.clear();
+  }
+
   clearScope(dshSessionId: string, reason = 'Scope closed'): void {
     const scope = this.scopes.get(dshSessionId);
     if (!scope) return;
-    for (const parked of scope.parked.values()) {
-      parked.reject(new Error(reason));
-    }
-    scope.parked.clear();
+    this.rejectParkedCalls(dshSessionId, reason);
     this.scopes.delete(dshSessionId);
   }
 
