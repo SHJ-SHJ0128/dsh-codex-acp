@@ -1,0 +1,4 @@
+- insert:
+    - id: llm-codex-acp
+      name: dsh-codex-acp
+      inject: [llm]

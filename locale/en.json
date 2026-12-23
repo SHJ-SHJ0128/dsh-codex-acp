@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Codex ACP",
+    "description": "Connects local Codex CLI to DeepSeek Harness via @agentclientprotocol/codex-acp over stdio, reusing existing CLI authentication."
+  }
+}
