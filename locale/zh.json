@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Codex ACP",
+    "description": "通过 @agentclientprotocol/codex-acp（stdio）将本机 Codex CLI 接入 DeepSeek Harness，复用现有 CLI 登录状态。"
+  }
+}
