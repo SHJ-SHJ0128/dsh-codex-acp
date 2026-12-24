@@ -3,8 +3,26 @@
   "version": "0.1.0",
   "description": "DeepSeek Harness host bundle connecting local Codex CLI via @agentclientprotocol/codex-acp.",
   "displayName": "Codex ACP",
-  "private": true,
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SHJ-SHJ0128/dsh-codex-acp.git"
+  },
+  "homepage": "https://github.com/SHJ-SHJ0128/dsh-codex-acp#readme",
+  "bugs": {
+    "url": "https://github.com/SHJ-SHJ0128/dsh-codex-acp/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "codex",
+    "acp",
+    "model-provider"
+  ],
   "icon": "./icon.svg",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -14,7 +32,7 @@
     "./icon": "./icon.svg"
   },
   "engines": {
-    "node": ">=24.22.3",
+    "node": "^24.22.3 || >=26.13.1",
     "dsh": ">=0.3.0-rc.4 <0.5.0-0"
   },
   "dsh": {
@@ -27,7 +45,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",

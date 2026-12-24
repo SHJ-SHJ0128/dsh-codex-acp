@@ -1,4 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  findExecutableInPath,
+  probeCodexBinary,
+  probeExecutable,
+  resolveExecutablePath,
+} from '../src/runtime/binary-probe.js';
 import { buildSanitizedEnv, redactSensitiveText } from '../src/runtime/redact.js';
 import { parseCatalogFromSessionSetup } from '../src/session/catalog.js';
 
@@ -54,5 +63,84 @@ describe('catalog parsing', () => {
     expect(catalog.models.map((m) => m.id)).toEqual(['gpt-6.1-codex']);
     expect(catalog.effortsByModel.get('gpt-6.1-codex')?.defaultEffort).toBe('medium');
     expect(catalog.effortsByModel.get('gpt-6.1-codex')?.efforts.map((e) => e.id)).toEqual(['low', 'medium']);
+  });
+});
+
+describe('binary probe & PATH fallback', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function makeFakeBinary(dir: string, name: string, versionOutput: string): string {
+    const filePath = join(dir, name);
+    writeFileSync(filePath, `#!/bin/sh\necho "${versionOutput}"\n`, 'utf8');
+    chmodSync(filePath, 0o755);
+    return filePath;
+  }
+
+  it('finds executable in PATH and falls back when default path is absent', async () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'dsh-codex-acp-bin-'));
+    tempDirs.push(binDir);
+    const fakeCodex = makeFakeBinary(binDir, 'codex', 'codex-cli 0.166.0');
+    const fakeAcp = makeFakeBinary(binDir, 'codex-acp', 'codex-acp 2.17.0');
+    const missingDefaultCodex = join(binDir, 'missing-default-codex');
+    const missingDefaultAcp = join(binDir, 'missing-default-codex-acp');
+
+    expect(findExecutableInPath('codex', binDir)).toBe(fakeCodex);
+
+    const codexResult = await probeCodexBinary(missingDefaultCodex, {
+      defaultPath: missingDefaultCodex,
+      fallbackBinaryName: 'codex',
+      pathEnv: binDir,
+    });
+    expect(codexResult.realPath).toBe(realpathSync(fakeCodex));
+    expect(codexResult.version).toBe('0.166.0');
+
+    const acpResult = await probeExecutable(missingDefaultAcp, 'codexAcpPath', {
+      defaultPath: missingDefaultAcp,
+      fallbackBinaryName: 'codex-acp',
+      pathEnv: binDir,
+    });
+    expect(acpResult.realPath).toBe(realpathSync(fakeAcp));
+    expect(acpResult.version).toBe('2.17.0');
+  });
+
+  it('keeps explicit configured path priority and does not silently fall back on missing custom path', () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'dsh-codex-acp-bin-'));
+    tempDirs.push(binDir);
+    makeFakeBinary(binDir, 'codex', 'codex-cli 0.166.0');
+
+    const explicitMissing = join(binDir, 'custom-nonexistent-codex');
+    const defaultPath = join(binDir, 'default-codex');
+
+    expect(() =>
+      resolveExecutablePath(explicitMissing, 'codexPath', {
+        defaultPath,
+        fallbackBinaryName: 'codex',
+        pathEnv: binDir,
+      }),
+    ).toThrow(`codexPath does not exist at path: ${explicitMissing}`);
+  });
+
+  it('rejects relative paths and reports missing default binary when not in PATH', () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'dsh-codex-acp-empty-'));
+    tempDirs.push(emptyDir);
+    const missingDefault = join(emptyDir, 'missing-default');
+
+    expect(() => resolveExecutablePath('codex', 'codexPath')).toThrow(
+      'codexPath must be an absolute path (got: codex)',
+    );
+    expect(() =>
+      resolveExecutablePath(missingDefault, 'codexPath', {
+        defaultPath: missingDefault,
+        fallbackBinaryName: 'codex',
+        pathEnv: emptyDir,
+      }),
+    ).toThrow(`codexPath does not exist at default path "${missingDefault}", and "codex" was not found in PATH`);
   });
 });

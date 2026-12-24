@@ -18,6 +18,8 @@ import {
 import { AcpClient, type AcpPermissionRequest, type AcpPermissionResponse } from '../runtime/acp-client.js';
 import {
   collectProcessTreeEvidence,
+  DEFAULT_CODEX_ACP_PATH,
+  DEFAULT_CODEX_PATH,
   probeCodexBinary,
   probeExecutable,
   type BinaryProbeResult,
@@ -658,8 +660,14 @@ export class CodexAcpAdapter {
     this.initPromise = (async () => {
       const config = this.getConfig();
       if (!this.clientFactory) {
-        this.codexProbe = await probeCodexBinary(config.codexPath);
-        this.codexAcpProbe = await probeExecutable(config.codexAcpPath, 'codexAcpPath');
+        this.codexProbe = await probeCodexBinary(config.codexPath, {
+          fallbackBinaryName: 'codex',
+          defaultPath: DEFAULT_CODEX_PATH,
+        });
+        this.codexAcpProbe = await probeExecutable(config.codexAcpPath, 'codexAcpPath', {
+          fallbackBinaryName: 'codex-acp',
+          defaultPath: DEFAULT_CODEX_ACP_PATH,
+        });
       }
 
       const env = buildSanitizedEnv({

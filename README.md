@@ -2,12 +2,42 @@
 
 DeepSeek Harness（DSH）的 Codex ACP LLM provider。Codex 执行原生命令和文件工具；需要审批的 ACP 请求交给 DSH 审批服务。AgentTeams 协调工具通过本地桥交给 DSH 执行，同一 ACP 会话在结果返回后继续运行。
 
-## 版本与准备
+## 前置条件与版本要求
 
-- 插件声明的要求：Node.js `>=24.22.3`，DSH `>=0.3.0-rc.4 <0.4.0-0`；peer 依赖为 `@deepseek-ai/cordis >=4.2.0 <5`、`@deepseek-ai/dsh-llm` 和 `@deepseek-ai/dsh-subprocess >=0.3.0-rc.4 <0.4.0-0`。
-- 安装并登录可用的 Codex CLI；另需 `@agentclientprotocol/codex-acp`。二者路径必须是可执行文件的绝对路径。已知 M3 使用过 `codex-acp 2.17.0`；这不是经过完整兼容性测试的版本范围。
-- 以下 macOS 示例中，默认二进制路径为 `/opt/homebrew/bin/codex` 和 `/opt/homebrew/bin/codex-acp`。其他机器请按实际路径设置。
-- 以下 desktop 安装流程是待人工执行的步骤；本项目尚未完成真实 DSH Desktop GUI 审批验收。
+- **DeepSeek Harness (DSH)**：`>=0.3.0-rc.4 <0.5.0-0`（peer 依赖 `@deepseek-ai/cordis >=4.2.0 <5`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-subprocess >=0.3.0-rc.4 <0.5.0-0`）。
+- **Node.js**：`>=24.22.3`。
+- **Codex CLI**：已安装并完成登录的本地 `codex` 可执行文件，版本要求 `>=0.166.0`。
+- **Codex ACP**：已安装 `@agentclientprotocol/codex-acp`（提供 `codex-acp` 可执行文件；已知 M3 使用过 `codex-acp 2.17.0`）。
+- **跨机器路径探测**：`codexPath` 与 `codexAcpPath` 默认指向 `/opt/homebrew/bin/codex` 和 `/opt/homebrew/bin/codex-acp`。当默认路径不存在时，插件会自动回退到系统 `PATH` 中探测 `codex` / `codex-acp` 的绝对路径；若你显式配置了自定义的绝对路径，则始终以显式配置优先（不会静默回退）。
+
+## 安装方式
+
+### 1. 通过 dshmarket 安装（推荐）
+
+在 DeepSeek Harness 中打开插件市场（`dshmarket`），搜索 `dsh-codex-acp`（显示名称 **Codex ACP**）并点击安装与启用，随后按需重启或重载对应 profile 即可使用 `codex-acp` provider。
+
+### 2. 通过 npm / DSH CLI 安装
+
+如果你已安装 DSH CLI，可直接从 npm 安装并添加到目标 profile（例如 `desktop`）：
+
+```sh
+dsh plugin --profile desktop add dsh-codex-acp
+```
+
+或在对应的 DSH profile 目录中通过包管理器安装 `dsh-codex-acp` 并将其加入 `dsh.profile.bundles`。安装后如需自定义二进制路径或超时配置，可在 profile 的 `cordis.patch.yml` 中配置 `llm-codex-acp`。
+
+### 3. 从 GitHub 源码安装（本地开发 / 调试）
+
+仓库地址：<https://github.com/SHJ-SHJ0128/dsh-codex-acp>
+
+```sh
+git clone https://github.com/SHJ-SHJ0128/dsh-codex-acp.git
+cd dsh-codex-acp
+npm ci
+npm run check
+```
+
+然后使用 `dsh plugin --profile desktop add link:<仓库绝对路径>` 链接到本地 profile（详见下方 Desktop profile 安装步骤）。
 
 ## 安装到现有 desktop profile
 
@@ -16,7 +46,7 @@ DeepSeek Harness（DSH）的 Codex ACP LLM provider。Codex 执行原生命令�
 1. 构建本仓库，并检查版本和二进制路径：
 
    ```sh
-   cd /Users/shj/Documents/Code/dsh-codex-acp
+   cd /path/to/dsh-codex-acp
    node --version
    /opt/homebrew/bin/codex --version
    /opt/homebrew/bin/codex-acp --version
@@ -46,7 +76,7 @@ DeepSeek Harness（DSH）的 Codex ACP LLM provider。Codex 执行原生命令�
 4. 将构建好的本地包链接进 desktop profile：
 
    ```sh
-   '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh' plugin --profile desktop add link:/Users/shj/Documents/Code/dsh-codex-acp
+   '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh' plugin --profile desktop add link:/path/to/dsh-codex-acp
    ```
 
    DSH CLI 将 `plugin` 的参数转发给 profile 中的 pnpm。检查 `~/.dsh/profiles/desktop/package.json` 的依赖中有 `dsh-codex-acp`，并在 `dsh.profile.bundles` 数组追加 `"dsh-codex-acp"`（如果尚不存在）；保留既有 bundle 顺序与内容。bundle 声明会应用本项目的 `cordis.patch.yml`，注册 `llm-codex-acp`。
@@ -81,8 +111,8 @@ DeepSeek Harness（DSH）的 Codex ACP LLM provider。Codex 执行原生命令�
 
 | 设置 | 默认值 | 作用 |
 | --- | --- | --- |
-| `codexPath` | `/opt/homebrew/bin/codex` | Codex CLI 绝对路径 |
-| `codexAcpPath` | `/opt/homebrew/bin/codex-acp` | Codex ACP 可执行文件绝对路径 |
+| `codexPath` | `/opt/homebrew/bin/codex` | Codex CLI 绝对路径（默认路径不存在时回退探测 `PATH` 中的 `codex`） |
+| `codexAcpPath` | `/opt/homebrew/bin/codex-acp` | Codex ACP 可执行文件绝对路径（默认路径不存在时回退探测 `PATH` 中的 `codex-acp`） |
 | `extraArgs` | `[]` | 传给 ACP 进程的额外参数 |
 | `initialAgentMode` | `read-only` | 初始模式；也可设置 `workspace-write` |
 | `handshakeTimeoutMs` | `30000` | ACP 初始化和会话建立超时 |

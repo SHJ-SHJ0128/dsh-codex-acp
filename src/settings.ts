@@ -1,4 +1,5 @@
 import Schema from '@deepseek-ai/schemastery';
+import { DEFAULT_CODEX_ACP_PATH, DEFAULT_CODEX_PATH } from './runtime/binary-probe.js';
 
 export type InitialAgentMode = 'read-only' | 'workspace-write';
 
@@ -16,8 +17,8 @@ export interface CodexAcpPluginConfig {
 }
 
 export const DEFAULT_CONFIG: CodexAcpPluginConfig = {
-  codexPath: '/opt/homebrew/bin/codex',
-  codexAcpPath: '/opt/homebrew/bin/codex-acp',
+  codexPath: DEFAULT_CODEX_PATH,
+  codexAcpPath: DEFAULT_CODEX_ACP_PATH,
   extraArgs: [],
   handshakeTimeoutMs: 30_000,
   requestTimeoutMs: 30_000,
@@ -31,10 +32,10 @@ export const DEFAULT_CONFIG: CodexAcpPluginConfig = {
 export const Config = Schema.object({
   codexPath: Schema.string()
     .default(DEFAULT_CONFIG.codexPath)
-    .description('Absolute path to local Codex CLI executable (passed as CODEX_PATH to codex-acp).'),
+    .description('Absolute path to local Codex CLI executable (passed as CODEX_PATH to codex-acp; falls back to PATH if default path is absent).'),
   codexAcpPath: Schema.string()
     .default(DEFAULT_CONFIG.codexAcpPath)
-    .description('Absolute path to @agentclientprotocol/codex-acp executable.'),
+    .description('Absolute path to @agentclientprotocol/codex-acp executable (falls back to PATH if default path is absent).'),
   extraArgs: Schema.array(Schema.string())
     .default([])
     .description('Extra CLI arguments passed to codex-acp.'),

@@ -9,7 +9,17 @@ export { Config, normalizeConfig, type CodexAcpPluginConfig } from './settings.j
 export { CodexAcpAdapter, type CodexAcpAdapterHostHooks, type CodexAcpDiagnostics } from './session/adapter.js';
 export { CODEX_ACP_PROVIDER_ID } from './session/catalog.js';
 export { AcpClient, AcpRpcError } from './runtime/acp-client.js';
-export { collectProcessTreeEvidence, probeCodexBinary, probeExecutable } from './runtime/binary-probe.js';
+export {
+  collectProcessTreeEvidence,
+  DEFAULT_CODEX_ACP_PATH,
+  DEFAULT_CODEX_PATH,
+  findExecutableInPath,
+  probeCodexBinary,
+  probeExecutable,
+  resolveExecutablePath,
+  type BinaryProbeResult,
+  type ProbeExecutableOptions,
+} from './runtime/binary-probe.js';
 export { buildSanitizedEnv, redactSensitiveText } from './runtime/redact.js';
 export {
   DshApprovalPermissionHandler,
