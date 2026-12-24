@@ -1,17 +1,25 @@
 import { execFile } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
+import { delimiter, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
 export const MIN_CODEX_VERSION = '0.166.0';
+export const DEFAULT_CODEX_PATH = '/opt/homebrew/bin/codex';
+export const DEFAULT_CODEX_ACP_PATH = '/opt/homebrew/bin/codex-acp';
 
 export interface BinaryProbeResult {
   configuredPath: string;
   realPath: string;
   version: string | null;
   rawVersionOutput: string;
+}
+
+export interface ProbeExecutableOptions {
+  fallbackBinaryName?: string;
+  defaultPath?: string;
+  pathEnv?: string;
 }
 
 export interface ProcessTreeEvidence {
@@ -38,18 +46,67 @@ export function compareSemver(a: [number, number, number], b: [number, number, n
   return 0;
 }
 
-export async function probeExecutable(configuredPath: string, label: string): Promise<BinaryProbeResult> {
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findExecutableInPath(binaryName: string, pathEnv: string = process.env.PATH ?? ''): string | null {
+  if (!binaryName.trim()) return null;
+  const dirs = pathEnv.split(delimiter).filter((dir) => dir.trim().length > 0);
+  for (const dir of dirs) {
+    const candidate = resolve(dir, binaryName);
+    if (isAbsolute(candidate) && isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function resolveExecutablePath(
+  configuredPath: string,
+  label: string,
+  options?: ProbeExecutableOptions,
+): string {
   if (!isAbsolute(configuredPath)) {
     throw new Error(`${label} must be an absolute path (got: ${configuredPath})`);
   }
-  if (!existsSync(configuredPath)) {
-    throw new Error(`${label} does not exist at path: ${configuredPath}`);
+  if (existsSync(configuredPath)) {
+    return configuredPath;
   }
-  const realPath = realpathSync(configuredPath);
+
+  const fallbackBinaryName = options?.fallbackBinaryName;
+  const isDefaultPath = options?.defaultPath !== undefined && configuredPath === options.defaultPath;
+  if (fallbackBinaryName && isDefaultPath) {
+    const found = findExecutableInPath(fallbackBinaryName, options?.pathEnv);
+    if (found) {
+      return found;
+    }
+    throw new Error(
+      `${label} does not exist at default path "${configuredPath}", and "${fallbackBinaryName}" was not found in PATH`,
+    );
+  }
+
+  throw new Error(`${label} does not exist at path: ${configuredPath}`);
+}
+
+export async function probeExecutable(
+  configuredPath: string,
+  label: string,
+  options?: ProbeExecutableOptions,
+): Promise<BinaryProbeResult> {
+  const resolvedPath = resolveExecutablePath(configuredPath, label, options);
+  const realPath = realpathSync(resolvedPath);
+  const effectivePath = options?.pathEnv ?? process.env.PATH ?? '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin';
   const { stdout, stderr } = await execFileAsync(realPath, ['--version'], {
     timeout: 5000,
     env: {
-      PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+      PATH: effectivePath,
       HOME: process.env.HOME ?? '/tmp',
     },
   });
@@ -63,8 +120,15 @@ export async function probeExecutable(configuredPath: string, label: string): Pr
   };
 }
 
-export async function probeCodexBinary(codexPath: string): Promise<BinaryProbeResult> {
-  const result = await probeExecutable(codexPath, 'codexPath');
+export async function probeCodexBinary(
+  codexPath: string,
+  options?: ProbeExecutableOptions,
+): Promise<BinaryProbeResult> {
+  const result = await probeExecutable(codexPath, 'codexPath', {
+    fallbackBinaryName: 'codex',
+    defaultPath: DEFAULT_CODEX_PATH,
+    ...options,
+  });
   if (!result.version) {
     throw new Error(`Unable to parse Codex CLI version from "${codexPath}": ${result.rawVersionOutput}`);
   }

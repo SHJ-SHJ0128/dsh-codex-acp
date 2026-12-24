@@ -102,7 +102,6 @@ describe('CodexAcpAdapter with mock ACP server', () => {
     adapters.push(adapter);
 
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 50);
 
     const chunks = [];
     for await (const c of adapter.stream({
@@ -112,7 +111,9 @@ describe('CodexAcpAdapter with mock ACP server', () => {
       messages: [{ role: 'user', content: [{ type: 'text', text: 'TRIGGER_HANG' }] }],
     })) {
       chunks.push(c);
+      if (c.type === 'text-delta' && c.text === 'prompt-started') ac.abort();
     }
+    expect(chunks.some((c) => c.type === 'text-delta' && c.text === 'prompt-started')).toBe(true);
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: 'aborted' });
   });
 
