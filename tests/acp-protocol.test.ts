@@ -141,4 +141,39 @@ describe('CodexAcpAdapter with mock ACP server', () => {
       }
     }).rejects.toThrow(/broken state/i);
   });
+
+  it('extracts token usage from session/prompt result and ignores context-only usage_update', async () => {
+    const adapter = createMockAdapter();
+    adapters.push(adapter);
+
+    const chunks = [];
+    for await (const c of adapter.stream({
+      sessionId: 'dsh-codex-usage',
+      model: 'mock-gpt-codex',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'TRIGGER_CODEX_USAGE' }] }],
+    })) {
+      chunks.push(c);
+    }
+
+    const usageChunks = chunks.filter((c) => c.type === 'usage');
+    expect(usageChunks).toEqual([
+      {
+        type: 'usage',
+        usage: {
+          inputTokens: 800,
+          outputTokens: 250,
+          totalTokens: 1500,
+          cacheReadTokens: 300,
+          cacheWriteTokens: 50,
+          reasoningTokens: 100,
+        },
+      },
+    ]);
+
+    const usageIdx = chunks.findIndex((c) => c.type === 'usage');
+    const lastBlockEndIdx = chunks.findLastIndex((c) => c.type === 'block-end');
+    const finishIdx = chunks.findIndex((c) => c.type === 'finish');
+    expect(usageIdx).toBeGreaterThan(lastBlockEndIdx);
+    expect(usageIdx).toBeLessThan(finishIdx);
+  });
 });

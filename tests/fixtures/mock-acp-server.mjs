@@ -194,6 +194,44 @@ rl.on('line', (line) => {
       return;
     }
 
+    if (text.includes('TRIGGER_CODEX_USAGE')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'codex-usage-reply' },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'usage_update', used: 1200, size: 272000 },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          stopReason: 'end_turn',
+          usage: {
+            totalTokens: 1500,
+            inputTokens: 800,
+            cachedReadTokens: 300,
+            cachedWriteTokens: 50,
+            outputTokens: 250,
+            thoughtTokens: 100,
+          },
+        },
+      });
+      return;
+    }
+
     send({
       jsonrpc: '2.0',
       method: 'session/update',

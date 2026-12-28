@@ -8,6 +8,7 @@ import type {
   Message,
   PreparedAdapterCall,
   StreamChunk,
+  TokenUsage,
 } from '@deepseek-ai/dsh-llm';
 import {
   AgentTeamsMcpBridge,
@@ -84,6 +85,7 @@ interface ActiveTurnState {
   turnDone: boolean;
   turnError: Error | null;
   aborted: boolean;
+  promptUsage?: TokenUsage;
   pausedForToolCall: boolean;
   bridgeAllowedTools: Set<string>;
   observedMcpToolCalls: Map<string, ObservedMcpToolCall>;
@@ -92,6 +94,41 @@ interface ActiveTurnState {
   bindSignal: (signal?: AbortSignal) => void;
   fail: (err: Error) => void;
   cleanup: () => void;
+}
+
+function readNonNegativeTokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+export function extractTokenUsage(raw: unknown): TokenUsage | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+  const inputTokens = readNonNegativeTokenCount(rec.inputTokens);
+  const outputTokens = readNonNegativeTokenCount(rec.outputTokens);
+  const totalTokens = readNonNegativeTokenCount(rec.totalTokens);
+  const cacheReadTokens = readNonNegativeTokenCount(rec.cacheReadTokens ?? rec.cachedReadTokens);
+  const cacheWriteTokens = readNonNegativeTokenCount(rec.cacheWriteTokens ?? rec.cachedWriteTokens);
+  const reasoningTokens = readNonNegativeTokenCount(rec.reasoningTokens ?? rec.thoughtTokens);
+
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    totalTokens === undefined &&
+    cacheReadTokens === undefined &&
+    cacheWriteTokens === undefined &&
+    reasoningTokens === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    inputTokens: inputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
 }
 
 function redactSessionId(id: string): string {
@@ -433,7 +470,7 @@ export class CodexAcpAdapter {
     };
 
     turn.promptPromise = client
-      .request<{ stopReason?: string }>(
+      .request<{ stopReason?: string; usage?: unknown }>(
         'session/prompt',
         { sessionId: acpSessionId, prompt: promptParts },
         // The inactivity and parked-turn timer above bounds this request.
@@ -441,6 +478,7 @@ export class CodexAcpAdapter {
       )
       .then((res) => {
         if (res?.stopReason === 'cancelled') turn.aborted = true;
+        turn.promptUsage = extractTokenUsage(res?.usage);
         turn.turnDone = true;
       })
       .catch((err) => {
@@ -565,6 +603,9 @@ export class CodexAcpAdapter {
       this.closeOpenBlock(turn);
       while (turn.queue.length > 0) {
         yield turn.queue.shift()!;
+      }
+      if (turn.promptUsage) {
+        yield { type: 'usage', usage: turn.promptUsage };
       }
 
       if (turn.aborted) {
@@ -766,12 +807,13 @@ export class CodexAcpAdapter {
       turn.openBlockText += content.text;
       this.pushTurnChunk(turn, { type: 'reasoning-delta', index: turn.openBlockIndex!, text: content.text });
     } else if (kind === 'usage_update' || kind === 'token_usage') {
-      const inputTokens = typeof update.inputTokens === 'number' ? update.inputTokens : 0;
-      const outputTokens = typeof update.outputTokens === 'number' ? update.outputTokens : 0;
-      this.pushTurnChunk(turn, {
-        type: 'usage',
-        usage: { inputTokens, outputTokens },
-      });
+      const usage = extractTokenUsage(update);
+      if (usage) {
+        this.pushTurnChunk(turn, {
+          type: 'usage',
+          usage,
+        });
+      }
     } else if (kind === 'tool_call' || kind === 'tool_call_update') {
       const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : undefined;
       const rawInput =
