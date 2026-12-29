@@ -86,6 +86,7 @@ interface ActiveTurnState {
   turnError: Error | null;
   aborted: boolean;
   promptUsage?: TokenUsage;
+  reportedUsage?: TokenUsage;
   pausedForToolCall: boolean;
   bridgeAllowedTools: Set<string>;
   observedMcpToolCalls: Map<string, ObservedMcpToolCall>;
@@ -100,8 +101,8 @@ function readNonNegativeTokenCount(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-export function extractTokenUsage(raw: unknown): TokenUsage | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
+export function extractTokenUsage(raw: unknown, previous?: TokenUsage): TokenUsage | undefined {
+  if (!raw || typeof raw !== 'object') return previous;
   const rec = raw as Record<string, unknown>;
   const inputTokens = readNonNegativeTokenCount(rec.inputTokens);
   const outputTokens = readNonNegativeTokenCount(rec.outputTokens);
@@ -118,17 +119,36 @@ export function extractTokenUsage(raw: unknown): TokenUsage | undefined {
     cacheWriteTokens === undefined &&
     reasoningTokens === undefined
   ) {
-    return undefined;
+    return previous;
   }
 
   return {
-    inputTokens: inputTokens ?? 0,
-    outputTokens: outputTokens ?? 0,
+    ...previous,
+    inputTokens: inputTokens ?? previous?.inputTokens ?? 0,
+    outputTokens: outputTokens ?? previous?.outputTokens ?? 0,
     ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
   };
+}
+
+// ACP snapshots span the entire prompt, including any DSH tool-result resumes.
+export function* flushUsage(turn: Pick<ActiveTurnState, 'promptUsage' | 'reportedUsage'>): Generator<StreamChunk> {
+  const current = turn.promptUsage;
+  if (!current) return;
+  const delta = { ...current };
+  const reported = turn.reportedUsage;
+  if (reported) {
+    for (const key of Object.keys(current) as (keyof TokenUsage)[]) {
+      const previous = reported[key] ?? 0;
+      delta[key] = Math.max(0, current[key]! - previous);
+      reported[key] = previous + delta[key]!;
+    }
+    if (!Object.values(delta).some(Boolean)) return;
+  }
+  turn.reportedUsage ??= { ...current };
+  yield { type: 'usage', usage: delta };
 }
 
 function redactSessionId(id: string): string {
@@ -478,7 +498,7 @@ export class CodexAcpAdapter {
       )
       .then((res) => {
         if (res?.stopReason === 'cancelled') turn.aborted = true;
-        turn.promptUsage = extractTokenUsage(res?.usage);
+        turn.promptUsage = extractTokenUsage(res?.usage, turn.promptUsage);
         turn.turnDone = true;
       })
       .catch((err) => {
@@ -590,6 +610,7 @@ export class CodexAcpAdapter {
         }
         if (turn.pausedForToolCall) {
           mapping.syncedMessageCount = messageCount;
+          yield* flushUsage(turn);
           yield { type: 'finish', reason: 'tool-calls' };
           return;
         }
@@ -604,9 +625,7 @@ export class CodexAcpAdapter {
       while (turn.queue.length > 0) {
         yield turn.queue.shift()!;
       }
-      if (turn.promptUsage) {
-        yield { type: 'usage', usage: turn.promptUsage };
-      }
+      yield* flushUsage(turn);
 
       if (turn.aborted) {
         mapping.inFlight = false;
@@ -746,7 +765,7 @@ export class CodexAcpAdapter {
         'initialize',
         {
           protocolVersion: 1,
-          clientInfo: { name: 'dsh-codex-acp', version: '0.1.0' },
+          clientInfo: { name: 'dsh-codex-acp', version: '0.1.2' },
           clientCapabilities: {},
         },
         { timeoutMs: config.handshakeTimeoutMs },
@@ -807,13 +826,7 @@ export class CodexAcpAdapter {
       turn.openBlockText += content.text;
       this.pushTurnChunk(turn, { type: 'reasoning-delta', index: turn.openBlockIndex!, text: content.text });
     } else if (kind === 'usage_update' || kind === 'token_usage') {
-      const usage = extractTokenUsage(update);
-      if (usage) {
-        this.pushTurnChunk(turn, {
-          type: 'usage',
-          usage,
-        });
-      }
+      turn.promptUsage = extractTokenUsage(update, turn.promptUsage);
     } else if (kind === 'tool_call' || kind === 'tool_call_update') {
       const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : undefined;
       const rawInput =

@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-acp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DeepSeek Harness host bundle connecting local Codex CLI via @agentclientprotocol/codex-acp.",
   "displayName": "Codex ACP",
   "type": "module",

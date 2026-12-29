@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AcpClient } from '../src/runtime/acp-client.js';
-import { CodexAcpAdapter } from '../src/session/adapter.js';
+import { CodexAcpAdapter, extractTokenUsage, flushUsage } from '../src/session/adapter.js';
 import { DEFAULT_CONFIG } from '../src/settings.js';
 
 const MOCK_SERVER = resolve(process.cwd(), 'tests/fixtures/mock-acp-server.mjs');
@@ -114,6 +114,7 @@ describe('CodexAcpAdapter with mock ACP server', () => {
       if (c.type === 'text-delta' && c.text === 'prompt-started') ac.abort();
     }
     expect(chunks.some((c) => c.type === 'text-delta' && c.text === 'prompt-started')).toBe(true);
+    expect(chunks.at(-2)).toEqual({ type: 'usage', usage: { inputTokens: 800, outputTokens: 20, cacheReadTokens: 300 } });
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: 'aborted' });
   });
 
@@ -175,5 +176,26 @@ describe('CodexAcpAdapter with mock ACP server', () => {
     const finishIdx = chunks.findIndex((c) => c.type === 'finish');
     expect(usageIdx).toBeGreaterThan(lastBlockEndIdx);
     expect(usageIdx).toBeLessThan(finishIdx);
+
+    const next = [];
+    for await (const c of adapter.stream({
+      sessionId: 'dsh-codex-usage',
+      model: 'mock-gpt-codex',
+      messages: [{ role: 'user', content: 'TRIGGER_CODEX_USAGE' }, { role: 'user', content: 'next' }],
+    })) next.push(c);
+    expect(next.filter(c => c.type === 'usage')).toEqual([
+      { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } },
+    ]);
   });
+});
+
+it('reports only new prompt usage across repeated tool pauses and ignores context occupancy', () => {
+  expect(extractTokenUsage({ used: 300, size: 500 })).toBeUndefined();
+  const turn = { promptUsage: { inputTokens: 10, outputTokens: 2 } };
+  expect([...flushUsage(turn)]).toEqual([{ type: 'usage', usage: turn.promptUsage }]);
+  expect([...flushUsage(turn)]).toEqual([]);
+  turn.promptUsage = { inputTokens: 9, outputTokens: 5 };
+  expect([...flushUsage(turn)]).toEqual([{ type: 'usage', usage: { inputTokens: 0, outputTokens: 3 } }]);
+  turn.promptUsage = { inputTokens: 10, outputTokens: 5 };
+  expect([...flushUsage(turn)]).toEqual([]);
 });

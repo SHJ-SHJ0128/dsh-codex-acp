@@ -76,6 +76,12 @@ describe('CodexAcpAdapter MCP integration', () => {
     const sessionId = adapter.getAcpSessionId('mcp-resume');
     const second = await collect(adapter, resultOptions(initial, callId(first)));
     expect(second.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')).toBe('mcp:Delivered once');
+    expect(first.filter(c => c.type === 'usage')).toEqual([
+      { type: 'usage', usage: { inputTokens: 800, outputTokens: 20, cacheReadTokens: 300 } },
+    ]);
+    expect(second.filter(c => c.type === 'usage')).toEqual([
+      { type: 'usage', usage: { inputTokens: 0, outputTokens: 5, cacheReadTokens: 0 } },
+    ]);
     expect(second.at(-1)).toEqual({ type: 'finish', reason: 'stop' });
     expect(adapter.getAcpSessionId('mcp-resume')).toBe(sessionId);
   });

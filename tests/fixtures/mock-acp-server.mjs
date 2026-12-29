@@ -107,6 +107,12 @@ rl.on('line', (line) => {
     st?.prompts.push(text);
     if (st) st.cancelled = false;
 
+    if (/TRIGGER_(MCP|HANG|CODEX_USAGE)/.test(text)) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: {
+        sessionUpdate: 'usage_update', inputTokens: 800, outputTokens: 20, cachedReadTokens: 300,
+      } } });
+    }
+
     if (text.includes('TRIGGER_MCP')) {
       const mcpAbort = new AbortController();
       st.mcpAbort = mcpAbort;
@@ -134,7 +140,7 @@ rl.on('line', (line) => {
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: {
           sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `mcp:${body.result.content[0].text}` },
         } } });
-        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 800, outputTokens: 25 } } });
       }).catch((err) => {
         if (st.cancelled) send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
         else send({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message } });
@@ -221,8 +227,6 @@ rl.on('line', (line) => {
           stopReason: 'end_turn',
           usage: {
             totalTokens: 1500,
-            inputTokens: 800,
-            cachedReadTokens: 300,
             cachedWriteTokens: 50,
             outputTokens: 250,
             thoughtTokens: 100,
