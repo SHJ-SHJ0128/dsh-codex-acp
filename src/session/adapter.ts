@@ -765,7 +765,7 @@ export class CodexAcpAdapter {
         'initialize',
         {
           protocolVersion: 1,
-          clientInfo: { name: 'dsh-codex-acp', version: '0.1.2' },
+          clientInfo: { name: 'dsh-codex-acp', version: '0.1.3' },
           clientCapabilities: {},
         },
         { timeoutMs: config.handshakeTimeoutMs },

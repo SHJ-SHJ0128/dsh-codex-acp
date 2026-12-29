@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex ACP",
-    "description": "通过 @agentclientprotocol/codex-acp（stdio）将本机 Codex CLI 接入 DeepSeek Harness，复用现有 CLI 登录状态。"
+    "description": "将本机已登录的 OpenAI Codex CLI 作为 codex-acp 模型提供方接入 DeepSeek Harness（直接复用 CLI 登录态，免填 API Key）。使用前请先全局安装 @openai/codex 与 @agentclientprotocol/codex-acp 并执行 codex login；启用插件后即可在会话模型选择器中选用动态发现的 Codex 模型与推理强度。原生命令/文件权限请求接入 DSH 审批弹窗（拒绝或超时默认拦截），内置本地 MCP 桥支持 AgentTeams 多智能体协同，并完整上报输入、输出、缓存命中与推理 Token 用量供账单插件统计。"
   }
 }

@@ -1,34 +1,97 @@
-# dsh-codex-acp
+# dsh-codex-acp（Codex ACP 模型提供方）
 
-DeepSeek Harness（DSH）的 Codex ACP LLM provider。Codex 执行原生命令和文件工具；需要审批的 ACP 请求交给 DSH 审批服务。AgentTeams 协调工具通过本地桥交给 DSH 执行，同一 ACP 会话在结果返回后继续运行。
+将本机已登录的 **OpenAI Codex CLI** 通过官方 ACP 协议（`@agentclientprotocol/codex-acp`）接入 **DeepSeek Harness (DSH)**，注册为 `codex-acp` 模型提供方。
 
-## 前置条件与版本要求
+- **免填 API Key**：直接复用本机 `codex login` 的账号/订阅登录态，不在 DSH 中重复配置或存储 OpenAI 密钥。
+- **动态模型与推理档位**：自动发现当前账号下可用的全部 Codex 模型及推理强度（如 `low` / `medium` / `high`），直接在 DSH 对话框的模型选择器中切换。
+- **原生执行 + DSH 审批联动**：Codex 原生执行命令与文件读写；遇到需要确认的操作时自动唤起 DSH 审批弹窗（拒绝、取消或超时均默认拦截，fail-closed）。
+- **支持 AgentTeams 协同**：内置本地鉴权 MCP 桥，可将 `codex-acp` 模型选作 AgentTeams 团队成员，与 Gemini / Claude / DeepSeek 等模型分工协作。
+- **完整 Token 用量上报**：按轮准确上报 `inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens` 与 `reasoningTokens`，无缝对接 `@kenz1117/dsh-ui-usage-billing` 等用量账单插件。
 
-- **DeepSeek Harness (DSH)**：`>=0.3.0-rc.4 <0.5.0-0`（peer 依赖 `@deepseek-ai/cordis >=4.2.0 <5`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-subprocess >=0.3.0-rc.4 <0.5.0-0`）。
-- **Node.js**：`>=24.22.3`。
-- **Codex CLI**：已安装并完成登录的本地 `codex` 可执行文件，版本要求 `>=0.166.0`。
-- **Codex ACP**：已安装 `@agentclientprotocol/codex-acp`（提供 `codex-acp` 可执行文件；已知 M3 使用过 `codex-acp 2.17.0`）。
-- **跨机器路径探测**：`codexPath` 与 `codexAcpPath` 默认指向 `/opt/homebrew/bin/codex` 和 `/opt/homebrew/bin/codex-acp`。当默认路径不存在时，插件会自动回退到系统 `PATH` 中探测 `codex` / `codex-acp` 的绝对路径；若你显式配置了自定义的绝对路径，则始终以显式配置优先（不会静默回退）。
+---
 
-## 安装方式
+## 三步快速上手（新手推荐）
 
-### 1. 通过 dshmarket 安装（推荐）
+### 第一步：安装并登录本机 Codex CLI 与 ACP 桥接器
 
-在 DeepSeek Harness 中打开插件市场（`dshmarket`），搜索 `dsh-codex-acp`（显示名称 **Codex ACP**）并点击安装与启用，随后按需重启或重载对应 profile 即可使用 `codex-acp` provider。
-
-### 2. 通过 npm / DSH CLI 安装
-
-如果你已安装 DSH CLI，可直接从 npm 安装并添加到目标 profile（例如 `desktop`）：
+在终端执行以下命令安装两个命令行工具，并完成一次登录（如果你已经用过 Codex CLI 并登录过，只需补装第二个包）：
 
 ```sh
-dsh plugin --profile desktop add dsh-codex-acp
+npm install -g @openai/codex @agentclientprotocol/codex-acp
+codex login
 ```
 
-或在对应的 DSH profile 目录中通过包管理器安装 `dsh-codex-acp` 并将其加入 `dsh.profile.bundles`。安装后如需自定义二进制路径或超时配置，可在 profile 的 `cordis.patch.yml` 中配置 `llm-codex-acp`。
+验证两个命令均可在终端正常运行：
 
-### 3. 从 GitHub 源码安装（本地开发 / 调试）
+```sh
+codex --version
+codex-acp --version
+```
 
-仓库地址：<https://github.com/SHJ-SHJ0128/dsh-codex-acp>
+> 插件默认依次检查 `/opt/homebrew/bin/` 及系统 `PATH` 中的 `codex` 与 `codex-acp`，Mac（Apple Silicon / Intel）与 Linux 常规全局安装均可开箱即用，无需手写路径。
+
+### 第二步：在 DSH 插件市场一键安装
+
+1. 打开 DeepSeek Harness 左侧或设置中的 **插件市场（`dshmarket`）**。
+2. 搜索 **`dsh-codex-acp`**（或 **Codex ACP**），点击 **安装** 并确保插件处于 **已启用** 状态。
+   - *注：若通过命令行安装，也可执行：`dsh plugin --profile desktop add dsh-codex-acp`（首次发布 24 小时内如需立即拉取最新版可指定版本号，如 `dsh-codex-acp@0.1.3`）。*
+
+### 第三步：在对话或 AgentTeams 中选择模型开始使用
+
+- **日常单聊 / 编程**：新建或打开任意会话，点击输入框附近的 **模型选择器**，在 `Codex ACP (Local CLI)`（`codex-acp`）分组下选择模型与推理档位即可直接对话。
+- **作为 AgentTeams 队员（可选）**：若希望在 `/agent-teams` 组建多模型团队时派任务给 Codex，可在团队计划中指定 `provider: "codex-acp"` 及本机已发现的模型 ID（也可在设置或 `cordis.patch.yml` 的 `subagent-model-selection-settings.config.allowedModels` 中加入常用路由）。
+
+---
+
+## 常见问题排查（FAQ）
+
+1. **启用插件后模型列表里没有看到 `codex-acp` 的模型？**
+   - 请在终端运行 `codex --version` 和 `codex-acp --version` 确认两者均已安装，且运行过 `codex login` 完成账号授权。
+   - 若你的 Node 全局目录不在系统默认 `PATH`（例如使用了 `nvm` / `fnm` / `volta`），可在插件设置中将 `codexPath` 和 `codexAcpPath` 填为 `which codex` 与 `which codex-acp` 输出的绝对路径。
+2. **为什么默认不能直接改文件或执行高风险命令？**
+   - `initialAgentMode` 默认设为更安全的 `read-only`，越权操作会通过 DSH 审批弹窗询问你；如果你希望默认允许工作区内文件写入，可将 `initialAgentMode` 调整为 `workspace-write`。
+3. **账单插件（如 `@kenz1117/dsh-ui-usage-billing`）能否统计 Codex 用量？**
+   - `v0.1.2+` 已完整支持分项 Token（输入、输出、缓存命中、缓存写入、推理）与跨工具暂停的高水位差额上报，开启账单插件即可实时查看消耗。
+
+---
+
+## 可选配置项
+
+绝大多数用户保持默认即可；如需自定义，可在 DSH 插件设置或 profile 的 `cordis.patch.yml` 中按 `id: llm-codex-acp` 覆盖（时间单位均为毫秒）：
+
+| 设置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `codexPath` | `/opt/homebrew/bin/codex` | `codex` 可执行文件绝对路径（默认路径不存在时自动回退探测 `PATH`） |
+| `codexAcpPath` | `/opt/homebrew/bin/codex-acp` | `codex-acp` 可执行文件绝对路径（默认路径不存在时自动回退探测 `PATH`） |
+| `initialAgentMode` | `read-only` | 初始沙箱模式；可选 `read-only` 或 `workspace-write` |
+| `extraArgs` | `[]` | 传给 `codex-acp` 子进程的额外启动参数 |
+| `handshakeTimeoutMs` | `30000` | ACP 握手初始化与建连超时 |
+| `requestTimeoutMs` | `30000` | 常规 ACP JSON-RPC 请求超时 |
+| `promptTimeoutMs` | `300000` | 单轮无活动输出或等待挂起工具结果的超时上限 |
+| `approvalTimeoutMs` | `120000` | 等待 DSH 用户审批超时（超时自动拒绝放行） |
+| `cancelGraceMs` | `10000` | 用户点击停止后等待 ACP 确认取消的宽限时间 |
+| `enableDiagnosticsLog` | `false` | 是否开启详细运行诊断日志 |
+
+`cordis.patch.yml` 自定义示例：
+
+```yaml
+- id: llm-codex-acp
+  name: dsh-codex-acp
+  config:
+    codexPath: /opt/homebrew/bin/codex
+    codexAcpPath: /opt/homebrew/bin/codex-acp
+    initialAgentMode: workspace-write
+```
+
+---
+
+## 环境要求与从源码调试
+
+- **DeepSeek Harness (DSH)**：`>=0.3.0-rc.4 <0.5.0-0`
+- **Node.js**：`^24.22.3 || >=26.13.1`
+- **Codex CLI**：`>=0.166.0`
+
+本地克隆与构建校验：
 
 ```sh
 git clone https://github.com/SHJ-SHJ0128/dsh-codex-acp.git
@@ -37,97 +100,18 @@ npm ci
 npm run check
 ```
 
-然后使用 `dsh plugin --profile desktop add link:<仓库绝对路径>` 链接到本地 profile（详见下方 Desktop profile 安装步骤）。
+链接至本地 `desktop` profile 进行开发调试（执行前建议先备份 `~/.dsh/profiles/desktop/` 下的 `package.json` 与 `cordis.patch.yml`）：
 
-## 安装到现有 desktop profile
+```sh
+dsh plugin --profile desktop add link:/path/to/dsh-codex-acp
+```
 
-下面的例子使用 DSH Desktop 附带的 CLI，路径按本机实际安装位置调整。执行前先退出 Desktop，检查当前 profile 和工作树，确认备份目录不存在。不要覆盖现有备份，也不要修改 `~/.codex/config.toml`。
+卸载时执行 `dsh plugin --profile desktop remove dsh-codex-acp` 并清理手动添加的自定义配置条目即可，不会影响本机原有的 Codex CLI 登录态。
 
-1. 构建本仓库，并检查版本和二进制路径：
+---
 
-   ```sh
-   cd /path/to/dsh-codex-acp
-   node --version
-   /opt/homebrew/bin/codex --version
-   /opt/homebrew/bin/codex-acp --version
-   npm ci
-   npm run check
-   ```
+## 安全、日志与隐私
 
-   `npm ci` 会重建本仓库的 `node_modules`；`npm run check` 包含类型检查、构建和测试。
-
-2. 备份 `~/.dsh/profiles/desktop/cordis.patch.yml`、`package.json`、`pnpm-lock.yaml`，保留文件权限及时间戳。例如在终端执行：
-
-   ```sh
-   mkdir -p "$HOME/.dsh/backups"
-   m4_backup_dir=$(mktemp -d "$HOME/.dsh/backups/m4-desktop.XXXXXX")
-   cp -p "$HOME/.dsh/profiles/desktop/cordis.patch.yml" "$m4_backup_dir/"
-   cp -p "$HOME/.dsh/profiles/desktop/package.json" "$m4_backup_dir/"
-   cp -p "$HOME/.dsh/profiles/desktop/pnpm-lock.yaml" "$m4_backup_dir/"
-   printf 'Backup: %s\n' "$m4_backup_dir"
-   git status --short --branch
-   git rev-parse HEAD
-   ```
-
-   记录显示的备份位置和提交，便于回滚和区分之后的改动。勿备份或公开 `.env`、凭据和会话数据作为故障报告。
-
-3. 检查 `cordis.patch.yml` 中现有旧 ACP 路径。如果同一个 `insert` 中存在 `subagent-codex-acp` 和 `tool-subagent-codex-acp`，在完成备份后移除这两个完整条目；保留该 `insert` 下其他条目。不要删除 `subagent-codex` 或其他 provider。清理旧条目的目的在于避免旧 provider 路径和新 provider 同时可用。
-
-4. 将构建好的本地包链接进 desktop profile：
-
-   ```sh
-   '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh' plugin --profile desktop add link:/path/to/dsh-codex-acp
-   ```
-
-   DSH CLI 将 `plugin` 的参数转发给 profile 中的 pnpm。检查 `~/.dsh/profiles/desktop/package.json` 的依赖中有 `dsh-codex-acp`，并在 `dsh.profile.bundles` 数组追加 `"dsh-codex-acp"`（如果尚不存在）；保留既有 bundle 顺序与内容。bundle 声明会应用本项目的 `cordis.patch.yml`，注册 `llm-codex-acp`。
-
-5. 若需要在 AgentTeams 中显式选择此 provider，在 profile 的 `subagent-model-selection-settings.config.allowedModels` 列表添加实际可用的模型路由，例如：
-
-   ```yaml
-   - provider: codex-acp
-     model: gpt-6.1-terra
-   ```
-
-   模型列表由已登录 Codex ACP 动态发现；上面的模型 ID 只是示例，需以本机实际列出的 ID 为准，不保证每个账户都可用。保留其他 provider 的条目，不要重复添加同一路由。
-
-6. 需要覆盖默认设置时，在 profile patch 中添加或修改以下按 ID 配置的条目，并将路径替换为本机路径：
-
-   ```yaml
-   - id: llm-codex-acp
-     name: dsh-codex-acp
-     config:
-       codexPath: /opt/homebrew/bin/codex
-       codexAcpPath: /opt/homebrew/bin/codex-acp
-       initialAgentMode: read-only
-   ```
-
-7. 启动 Desktop，检查 `codex-acp` provider 和可用模型。再在临时工作区分别验证人工允许一次、拒绝一次以及同会话续聊；只有观察到真实 GUI 点击结果后才能标记 GUI 验收通过。
-
-该流程涉及安装和 profile 修改，实际执行前应由使用者确认。旧路径的包可能被其他功能使用，不要因为移除两个 patch 条目就自动卸载其依赖。
-
-## 配置
-
-以下值由 `src/settings.ts` 提供；时间单位为毫秒。
-
-| 设置 | 默认值 | 作用 |
-| --- | --- | --- |
-| `codexPath` | `/opt/homebrew/bin/codex` | Codex CLI 绝对路径（默认路径不存在时回退探测 `PATH` 中的 `codex`） |
-| `codexAcpPath` | `/opt/homebrew/bin/codex-acp` | Codex ACP 可执行文件绝对路径（默认路径不存在时回退探测 `PATH` 中的 `codex-acp`） |
-| `extraArgs` | `[]` | 传给 ACP 进程的额外参数 |
-| `initialAgentMode` | `read-only` | 初始模式；也可设置 `workspace-write` |
-| `handshakeTimeoutMs` | `30000` | ACP 初始化和会话建立超时 |
-| `requestTimeoutMs` | `30000` | 普通 ACP 请求超时 |
-| `promptTimeoutMs` | `300000` | 回合无活动时间及挂起工具结果的等待上限 |
-| `approvalTimeoutMs` | `120000` | 等待 DSH 审批超时，超时失败关闭 |
-| `cancelGraceMs` | `10000` | 取消后等待 ACP 确认及关闭进程的宽限时间 |
-| `enableDiagnosticsLog` | `false` | 输出诊断日志；警告仍可能记录 |
-
-审批桥只处理 Codex ACP 实际发出的权限请求。仅 DSH `allowed-once` 对应 ACP `allow_once`；审批服务缺失、拒绝、取消、超时或异常时不会放行。`workspace-write` 可能允许其沙箱策略内的写入，无需假设每个文件操作都会弹窗。
-
-## 卸载与回滚
-
-退出 Desktop 后，先检查安装后 profile 是否有其他变更。移除 `dsh.profile.bundles` 中本插件条目及仅为本插件新增的 `llm-codex-acp` 配置、`allowedModels` 路由；如需要恢复旧 ACP 路径，从安装前备份中恢复那两个原始条目。通过 DSH CLI 的 `plugin --profile desktop remove dsh-codex-acp` 移除本地依赖并检查 profile 依赖和锁文件。若需恢复完整备份，先对照当前配置，避免覆盖安装后新加的其他设置；必要时恢复 `package.json`、`pnpm-lock.yaml` 和 `cordis.patch.yml` 的相应部分，再重启 Desktop 验证。不要删除 Codex 登录状态、其他插件或项目工作区。
-
-## 日志与隐私
-
-插件对子进程 stderr、诊断日志和审批目标摘要使用模式匹配脱敏，涵盖 Bearer token、部分 `sk-` 密钥、常见 JSON 凭据字段及部分环境变量赋值；子进程环境也采用允许列表。审批提示仍可能包含成员名、工作区、命令或目标路径。模式匹配不能保证捕获所有密钥或敏感内容，也不代表 Codex、DSH 或其他插件的日志均已脱敏。分享日志、配置或截图前，请自行检查并删除凭据、私人路径及敏感输入。
+- **最小环境变量**：启动 `codex-acp` 子进程时使用白名单环境变量，避免无关宿主密钥泄漏。
+- **日志脱敏**：对子进程 `stderr`、诊断输出和审批摘要内置正则脱敏（覆盖常见 Bearer token、`sk-` 密钥与凭据字段）；但公开分享日志或截图前仍请自行检查并隐去个人路径与敏感输入。
+- **审批默认安全（Fail-Closed）**：仅在收到 DSH 明确的 `allowed-once` 时向 ACP 返回单次放行；审批服务不可用、超时、取消或拒绝时一律拦截。
