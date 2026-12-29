@@ -12,23 +12,18 @@
 
 ## 三步快速上手（新手推荐）
 
-### 第一步：安装并登录本机 Codex CLI 与 ACP 桥接器
+### 第一步：确认本机 Codex 登录态（无需再单独安装 `codex-acp`）
 
-在终端执行以下命令安装两个命令行工具，并完成一次登录（如果你已经用过 Codex CLI 并登录过，只需补装第二个包）：
+插件已内置 `@agentclientprotocol/codex-acp` 依赖（及其附带的 `@openai/codex`），探测优先级为：**默认路径 `/opt/homebrew/bin/` → 系统 `PATH` → 插件内置依赖**（显式配置自定义路径时始终以显式配置优先）。
+
+如果你此前尚未登录过 Codex CLI，只需在终端安装并登录一次即可：
 
 ```sh
-npm install -g @openai/codex @agentclientprotocol/codex-acp
+npm install -g @openai/codex
 codex login
 ```
 
-验证两个命令均可在终端正常运行：
-
-```sh
-codex --version
-codex-acp --version
-```
-
-> 插件默认依次检查 `/opt/homebrew/bin/` 及系统 `PATH` 中的 `codex` 与 `codex-acp`，Mac（Apple Silicon / Intel）与 Linux 常规全局安装均可开箱即用，无需手写路径。
+> 若你本机已经登录过 Codex CLI，可以直接跳到第二步；本机未全局安装 `codex-acp` 或 `codex` 时，插件会自动回退使用自带版本。
 
 ### 第二步：在 DSH 插件市场一键安装
 

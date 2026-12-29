@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex ACP",
-    "description": "Connects a locally signed-in OpenAI Codex CLI to DeepSeek Harness as the codex-acp LLM provider (reusing your CLI authentication without entering API keys in DSH). Install @openai/codex and @agentclientprotocol/codex-acp globally and run codex login first; once enabled, dynamically discovered Codex models and reasoning efforts appear in the session model picker. Native command and file permission prompts route through DSH approval (fail-closed on rejection or timeout), a local MCP bridge enables AgentTeams coordination, and full input, output, cache-hit, and reasoning token usage is reported for billing plugins."
+    "description": "Connects a locally signed-in OpenAI Codex CLI to DeepSeek Harness as the codex-acp LLM provider (bundles @agentclientprotocol/codex-acp with automatic fallback so no separate ACP install is required, reusing CLI authentication without API keys in DSH). Run codex login first (if global codex/codex-acp are missing, the plugin falls back to the bundled copies); once enabled, dynamically discovered Codex models and reasoning efforts appear in the model picker. Native command and file permission prompts route through DSH approval (fail-closed on rejection or timeout), a local MCP bridge enables AgentTeams coordination, and full input, output, cache-hit, and reasoning token usage is reported for billing plugins."
   }
 }

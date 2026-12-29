@@ -6,6 +6,7 @@ import {
   findExecutableInPath,
   probeCodexBinary,
   probeExecutable,
+  resolveBundledBinaryPath,
   resolveExecutablePath,
 } from '../src/runtime/binary-probe.js';
 import { buildSanitizedEnv, redactSensitiveText } from '../src/runtime/redact.js';
@@ -142,5 +143,38 @@ describe('binary probe & PATH fallback', () => {
         pathEnv: emptyDir,
       }),
     ).toThrow(`codexPath does not exist at default path "${missingDefault}", and "codex" was not found in PATH`);
+  });
+
+  it('falls back to bundled @agentclientprotocol/codex-acp and its @openai/codex when absent from PATH', async () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'dsh-codex-acp-bundled-'));
+    tempDirs.push(emptyDir);
+    const missingDefaultAcp = join(emptyDir, 'missing-default-codex-acp');
+    const missingDefaultCodex = join(emptyDir, 'missing-default-codex');
+
+    const bundledAcp = resolveBundledBinaryPath('@agentclientprotocol/codex-acp', 'codex-acp');
+    const bundledCodex = resolveBundledBinaryPath('@openai/codex', 'codex', '@agentclientprotocol/codex-acp');
+    expect(bundledAcp).toBeTruthy();
+    expect(bundledCodex).toBeTruthy();
+
+    const acpResult = await probeExecutable(missingDefaultAcp, 'codexAcpPath', {
+      defaultPath: missingDefaultAcp,
+      fallbackBinaryName: 'codex-acp',
+      pathEnv: emptyDir,
+      bundledPackage: '@agentclientprotocol/codex-acp',
+      bundledBinName: 'codex-acp',
+    });
+    expect(acpResult.realPath).toBe(realpathSync(bundledAcp!));
+    expect(acpResult.version).toBeTruthy();
+
+    const codexResult = await probeCodexBinary(missingDefaultCodex, {
+      defaultPath: missingDefaultCodex,
+      fallbackBinaryName: 'codex',
+      pathEnv: emptyDir,
+      bundledPackage: '@openai/codex',
+      bundledBinName: 'codex',
+      bundledThroughPackage: '@agentclientprotocol/codex-acp',
+    });
+    expect(codexResult.realPath).toBe(realpathSync(bundledCodex!));
+    expect(codexResult.version).toBeTruthy();
   });
 });

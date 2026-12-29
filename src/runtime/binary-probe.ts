@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, isAbsolute, resolve } from 'node:path';
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { delimiter, dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -20,6 +21,9 @@ export interface ProbeExecutableOptions {
   fallbackBinaryName?: string;
   defaultPath?: string;
   pathEnv?: string;
+  bundledPackage?: string;
+  bundledBinName?: string;
+  bundledThroughPackage?: string;
 }
 
 export interface ProcessTreeEvidence {
@@ -68,6 +72,35 @@ export function findExecutableInPath(binaryName: string, pathEnv: string = proce
   return null;
 }
 
+export function resolveBundledBinaryPath(
+  packageName: string,
+  binName?: string,
+  throughPackage?: string,
+): string | null {
+  try {
+    let req = createRequire(import.meta.url);
+    if (throughPackage) {
+      const parentPkgJson = req.resolve(`${throughPackage}/package.json`);
+      req = createRequire(parentPkgJson);
+    }
+    const pkgJsonPath = req.resolve(`${packageName}/package.json`);
+    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as {
+      bin?: string | Record<string, string>;
+    };
+    const rel =
+      typeof pkg.bin === 'string'
+        ? pkg.bin
+        : pkg.bin && typeof pkg.bin === 'object'
+          ? (binName ? pkg.bin[binName] : Object.values(pkg.bin)[0])
+          : undefined;
+    if (!rel) return null;
+    const candidate = resolve(dirname(pkgJsonPath), rel);
+    return isAbsolute(candidate) && isExecutableFile(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveExecutablePath(
   configuredPath: string,
   label: string,
@@ -87,6 +120,16 @@ export function resolveExecutablePath(
     if (found) {
       return found;
     }
+    if (options?.bundledPackage) {
+      const bundled = resolveBundledBinaryPath(
+        options.bundledPackage,
+        options.bundledBinName ?? fallbackBinaryName,
+        options.bundledThroughPackage,
+      );
+      if (bundled) {
+        return bundled;
+      }
+    }
     throw new Error(
       `${label} does not exist at default path "${configuredPath}", and "${fallbackBinaryName}" was not found in PATH`,
     );
@@ -103,13 +146,18 @@ export async function probeExecutable(
   const resolvedPath = resolveExecutablePath(configuredPath, label, options);
   const realPath = realpathSync(resolvedPath);
   const effectivePath = options?.pathEnv ?? process.env.PATH ?? '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin';
-  const { stdout, stderr } = await execFileAsync(realPath, ['--version'], {
-    timeout: 5000,
-    env: {
-      PATH: effectivePath,
-      HOME: process.env.HOME ?? '/tmp',
+  const isNodeScript = /\.(?:m|c)?js$/i.test(realPath);
+  const { stdout, stderr } = await execFileAsync(
+    isNodeScript ? process.execPath : realPath,
+    isNodeScript ? [realPath, '--version'] : ['--version'],
+    {
+      timeout: 5000,
+      env: {
+        PATH: effectivePath,
+        HOME: process.env.HOME ?? '/tmp',
+      },
     },
-  });
+  );
   const rawVersionOutput = `${stdout}\n${stderr}`.trim();
   const parsed = parseSemver(rawVersionOutput);
   return {

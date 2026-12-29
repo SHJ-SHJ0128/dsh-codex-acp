@@ -723,10 +723,15 @@ export class CodexAcpAdapter {
         this.codexProbe = await probeCodexBinary(config.codexPath, {
           fallbackBinaryName: 'codex',
           defaultPath: DEFAULT_CODEX_PATH,
+          bundledPackage: '@openai/codex',
+          bundledBinName: 'codex',
+          bundledThroughPackage: '@agentclientprotocol/codex-acp',
         });
         this.codexAcpProbe = await probeExecutable(config.codexAcpPath, 'codexAcpPath', {
           fallbackBinaryName: 'codex-acp',
           defaultPath: DEFAULT_CODEX_ACP_PATH,
+          bundledPackage: '@agentclientprotocol/codex-acp',
+          bundledBinName: 'codex-acp',
         });
       }
 
@@ -765,7 +770,7 @@ export class CodexAcpAdapter {
         'initialize',
         {
           protocolVersion: 1,
-          clientInfo: { name: 'dsh-codex-acp', version: '0.1.3' },
+          clientInfo: { name: 'dsh-codex-acp', version: '0.1.4' },
           clientCapabilities: {},
         },
         { timeoutMs: config.handshakeTimeoutMs },
