@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import type {
   ContentBlock,
   GenerateOptions,
@@ -23,6 +24,7 @@ import {
   DEFAULT_CODEX_PATH,
   probeCodexBinary,
   probeExecutable,
+  resolveLaunchSpec,
   type BinaryProbeResult,
   type ProcessTreeEvidence,
 } from '../runtime/binary-probe.js';
@@ -42,6 +44,16 @@ import {
   type PermissionContextInfo,
 } from './permission.js';
 import { SessionStore } from './session-store.js';
+
+const require = createRequire(import.meta.url);
+const PKG_VERSION: string = (() => {
+  try {
+    const pkg = require('../../package.json') as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
 
 export interface CodexAcpDiagnostics {
   connected: boolean;
@@ -735,14 +747,21 @@ export class CodexAcpAdapter {
         });
       }
 
-      const env = buildSanitizedEnv({
-        codexPath: this.codexProbe?.realPath ?? config.codexPath,
-        initialAgentMode: config.initialAgentMode,
-      });
+      const launchSpec = resolveLaunchSpec(
+        this.codexAcpProbe?.realPath ?? config.codexAcpPath,
+        config.extraArgs,
+      );
+      const env: Record<string, string> = {
+        ...buildSanitizedEnv({
+          codexPath: this.codexProbe?.realPath ?? config.codexPath,
+          initialAgentMode: config.initialAgentMode,
+        }),
+        ...launchSpec.envPatch,
+      };
 
       const opts: ConstructorParameters<typeof AcpClient>[0] = {
-        command: this.codexAcpProbe?.realPath ?? config.codexAcpPath,
-        args: config.extraArgs,
+        command: launchSpec.command,
+        args: launchSpec.args,
         env,
         requestTimeoutMs: config.requestTimeoutMs,
         cancelGraceMs: config.cancelGraceMs,
@@ -770,7 +789,7 @@ export class CodexAcpAdapter {
         'initialize',
         {
           protocolVersion: 1,
-          clientInfo: { name: 'dsh-codex-acp', version: '0.1.5' },
+          clientInfo: { name: 'dsh-codex-acp', version: PKG_VERSION },
           clientCapabilities: {},
         },
         { timeoutMs: config.handshakeTimeoutMs },

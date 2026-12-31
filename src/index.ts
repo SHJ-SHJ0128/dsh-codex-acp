@@ -10,17 +10,22 @@ export { CodexAcpAdapter, type CodexAcpAdapterHostHooks, type CodexAcpDiagnostic
 export { CODEX_ACP_PROVIDER_ID } from './session/catalog.js';
 export { AcpClient, AcpRpcError } from './runtime/acp-client.js';
 export {
+  buildProbeEnv,
   collectProcessTreeEvidence,
   DEFAULT_CODEX_ACP_PATH,
   DEFAULT_CODEX_PATH,
   findExecutableInPath,
   probeCodexBinary,
   probeExecutable,
+  resolveBundledBinaryPath,
   resolveExecutablePath,
+  resolveLaunchSpec,
   type BinaryProbeResult,
+  type LaunchSpec,
+  type LaunchSpecOptions,
   type ProbeExecutableOptions,
 } from './runtime/binary-probe.js';
-export { buildSanitizedEnv, redactSensitiveText } from './runtime/redact.js';
+export { buildSanitizedEnv, DEFAULT_PATH, redactSensitiveText } from './runtime/redact.js';
 export {
   DshApprovalPermissionHandler,
   FailClosedPermissionHandler,

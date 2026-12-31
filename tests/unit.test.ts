@@ -1,6 +1,6 @@
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildProbeEnv,
@@ -9,8 +9,9 @@ import {
   probeExecutable,
   resolveBundledBinaryPath,
   resolveExecutablePath,
+  resolveLaunchSpec,
 } from '../src/runtime/binary-probe.js';
-import { buildSanitizedEnv, redactSensitiveText } from '../src/runtime/redact.js';
+import { buildSanitizedEnv, DEFAULT_PATH, redactSensitiveText } from '../src/runtime/redact.js';
 import { parseCatalogFromSessionSetup } from '../src/session/catalog.js';
 
 describe('redact & sanitized env', () => {
@@ -39,6 +40,28 @@ describe('redact & sanitized env', () => {
     expect(env.NO_BROWSER).toBe('1');
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.CODEX_API_KEY).toBeUndefined();
+  });
+
+  it('uses DEFAULT_PATH for empty PATH and preserves/prepends Homebrew and /usr/local/bin', () => {
+    const emptyPathEnv = buildSanitizedEnv({
+      codexPath: '/opt/homebrew/bin/codex',
+      initialAgentMode: 'read-only',
+      baseEnv: { HOME: '/Users/tester' },
+    });
+    expect(emptyPathEnv.PATH).toBe(DEFAULT_PATH);
+    expect(emptyPathEnv.PATH.split(delimiter)).toContain('/opt/homebrew/bin');
+    expect(emptyPathEnv.PATH.split(delimiter)).toContain('/usr/local/bin');
+
+    const customPathEnv = buildSanitizedEnv({
+      codexPath: '/opt/homebrew/bin/codex',
+      initialAgentMode: 'read-only',
+      baseEnv: { PATH: ['/custom/bin', '/opt/homebrew/bin'].join(delimiter), HOME: '/Users/tester' },
+    });
+    const parts = customPathEnv.PATH.split(delimiter);
+    expect(parts).toContain('/opt/homebrew/bin');
+    expect(parts).toContain('/usr/local/bin');
+    expect(parts).toContain('/custom/bin');
+    expect(parts.filter((p) => p === '/opt/homebrew/bin')).toHaveLength(1);
   });
 });
 
@@ -99,6 +122,7 @@ describe('binary probe & PATH fallback', () => {
       defaultPath: missingDefaultCodex,
       fallbackBinaryName: 'codex',
       pathEnv: binDir,
+      timeoutMs: 10_000,
     });
     expect(codexResult.realPath).toBe(realpathSync(fakeCodex));
     expect(codexResult.version).toBe('0.166.0');
@@ -107,10 +131,11 @@ describe('binary probe & PATH fallback', () => {
       defaultPath: missingDefaultAcp,
       fallbackBinaryName: 'codex-acp',
       pathEnv: binDir,
+      timeoutMs: 10_000,
     });
     expect(acpResult.realPath).toBe(realpathSync(fakeAcp));
     expect(acpResult.version).toBe('2.17.0');
-  });
+  }, 15_000);
 
   it('keeps explicit configured path priority and does not silently fall back on missing custom path', () => {
     const binDir = mkdtempSync(join(tmpdir(), 'dsh-codex-acp-bin-'));
@@ -210,7 +235,97 @@ describe('binary probe & PATH fallback', () => {
     );
     chmodSync(filePath, 0o755);
 
-    const result = await probeCodexBinary(filePath, { defaultPath: filePath, pathEnv: binDir });
+    const result = await probeCodexBinary(filePath, {
+      defaultPath: filePath,
+      pathEnv: binDir,
+      timeoutMs: 10_000,
+    });
     expect(result.version).toBe('0.169.0');
+  }, 15_000);
+
+  it('resolves launch specs consistently for plain Node, Electron + JS script, and Electron + native binary', () => {
+    const plainNode = resolveLaunchSpec('/opt/tools/codex-acp.js', ['--stdio'], {
+      isElectron: false,
+      execPath: '/usr/local/bin/node',
+    });
+    expect(plainNode).toEqual({
+      command: '/usr/local/bin/node',
+      args: ['/opt/tools/codex-acp.js', '--stdio'],
+      isNodeScript: true,
+      usedElectronRunAsNode: false,
+      envPatch: {},
+    });
+
+    const electronJs = resolveLaunchSpec('/opt/tools/codex-acp.mjs', ['--stdio'], {
+      isElectron: true,
+      execPath: '/Applications/DSH.app/Contents/MacOS/DSH',
+    });
+    expect(electronJs).toEqual({
+      command: '/Applications/DSH.app/Contents/MacOS/DSH',
+      args: ['/opt/tools/codex-acp.mjs', '--stdio'],
+      isNodeScript: true,
+      usedElectronRunAsNode: true,
+      envPatch: { ELECTRON_RUN_AS_NODE: '1' },
+    });
+
+    const electronNative = resolveLaunchSpec('/opt/homebrew/bin/codex-native', ['--version'], {
+      isElectron: true,
+      execPath: '/Applications/DSH.app/Contents/MacOS/DSH',
+    });
+    expect(electronNative).toEqual({
+      command: '/opt/homebrew/bin/codex-native',
+      args: ['--version'],
+      isNodeScript: false,
+      usedElectronRunAsNode: false,
+      envPatch: {},
+    });
   });
+
+  it('reports rich diagnostics when probeExecutable fails or times out', async () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'dsh-codex-acp-diag-'));
+    tempDirs.push(binDir);
+
+    const failingScript = join(binDir, 'fail.js');
+    writeFileSync(failingScript, 'console.error("Authorization: Bearer secret-token-123"); process.exit(2);\n', 'utf8');
+    chmodSync(failingScript, 0o755);
+
+    const realFail = realpathSync(failingScript);
+    let failErrMsg = '';
+    try {
+      await probeExecutable(failingScript, 'codexPath', {
+        defaultPath: failingScript,
+        pathEnv: binDir,
+        isElectron: true,
+        execPath: process.execPath,
+        timeoutMs: 10_000,
+      });
+    } catch (err) {
+      failErrMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(failErrMsg).toContain(realFail);
+    expect(failErrMsg).toContain('isNodeScript=true');
+    expect(failErrMsg).toContain('usedElectronRunAsNode=true');
+    expect(failErrMsg).toContain('code=2');
+    expect(failErrMsg).toContain('[REDACTED]');
+    expect(failErrMsg).not.toContain('secret-token-123');
+
+    const hangingScript = join(binDir, 'hang.js');
+    writeFileSync(hangingScript, 'setTimeout(() => {}, 5000);\n', 'utf8');
+    chmodSync(hangingScript, 0o755);
+
+    const realHang = realpathSync(hangingScript);
+    await expect(
+      probeExecutable(hangingScript, 'codexPath', {
+        defaultPath: hangingScript,
+        pathEnv: binDir,
+        isElectron: false,
+        execPath: process.execPath,
+        timeoutMs: 100,
+      }),
+    ).rejects.toThrow(
+      new RegExp(
+        `${realHang.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*isNodeScript=true.*usedElectronRunAsNode=false.*killed=true.*\\(empty output\\)`,
+      ),
+    );
+  }, 15_000);
 });

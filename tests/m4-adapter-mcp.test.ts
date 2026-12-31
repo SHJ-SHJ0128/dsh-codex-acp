@@ -1,7 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AcpClient } from '../src/runtime/acp-client.js';
+import { AcpClient, type AcpClientOptions } from '../src/runtime/acp-client.js';
 import { CodexAcpAdapter } from '../src/session/adapter.js';
 import { DEFAULT_CONFIG } from '../src/settings.js';
 
@@ -153,5 +154,52 @@ describe('CodexAcpAdapter MCP integration', () => {
     const session = (await adapter.getDiagnostics()).sessions[0];
     expect(session.inFlight).toBe(false);
     await expect(collect(adapter, resultOptions(initial, callId(first)))).rejects.toThrow(/broken/i);
+  });
+
+  it('uses unified launch spec for JS codexAcpPath and dynamic package version in initialize', async () => {
+    const pkg = JSON.parse(readFileSync(resolve(process.cwd(), 'package.json'), 'utf8')) as { version: string };
+    const jsAcpPath = '/opt/tools/codex-acp/dist/index.js';
+    const extraArgs = ['--custom-flag'];
+    let capturedOpts: AcpClientOptions | undefined;
+    let capturedInitParams: Record<string, unknown> | undefined;
+
+    const adapter = new CodexAcpAdapter(
+      () => ({
+        ...DEFAULT_CONFIG,
+        codexAcpPath: jsAcpPath,
+        extraArgs,
+      }),
+      undefined,
+      (opts) => {
+        capturedOpts = opts;
+        const client = new AcpClient({ ...opts, command: process.execPath, args: [server] });
+        const origRequest = client.request.bind(client);
+        client.request = (method, params, reqOpts) => {
+          if (method === 'initialize' && params && typeof params === 'object') {
+            capturedInitParams = params as Record<string, unknown>;
+          }
+          return origRequest(method, params, reqOpts);
+        };
+        return client;
+      },
+    );
+    adapters.push(adapter);
+
+    const models = await adapter.listModels('codex-acp');
+    expect(models.length).toBeGreaterThan(0);
+
+    expect(capturedOpts?.command).toBe(process.execPath);
+    expect(capturedOpts?.args).toEqual([jsAcpPath, ...extraArgs]);
+    expect(capturedOpts?.env.CODEX_PATH).toBe(DEFAULT_CONFIG.codexPath);
+    expect(capturedOpts?.env.INITIAL_AGENT_MODE).toBe(DEFAULT_CONFIG.initialAgentMode);
+    expect(capturedOpts?.env.NO_BROWSER).toBe('1');
+    if (process.versions.electron) {
+      expect(capturedOpts?.env.ELECTRON_RUN_AS_NODE).toBe('1');
+    } else {
+      expect(capturedOpts?.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    }
+
+    const clientInfo = capturedInitParams?.clientInfo as { name?: string; version?: string } | undefined;
+    expect(clientInfo).toEqual({ name: 'dsh-codex-acp', version: pkg.version });
   });
 });

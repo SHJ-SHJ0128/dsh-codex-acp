@@ -1,3 +1,7 @@
+import { delimiter } from 'node:path';
+
+export const DEFAULT_PATH = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'].join(delimiter);
+
 const SAFE_ENV_KEYS = [
   'PATH',
   'HOME',
@@ -38,11 +42,15 @@ export function buildSanitizedEnv(options: {
     }
   }
 
-  // Ensure Homebrew bin is reachable when DSH Desktop launches with minimal GUI PATH.
-  const currentPath = env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin';
-  if (!currentPath.split(':').includes('/opt/homebrew/bin')) {
-    env.PATH = `/opt/homebrew/bin:${currentPath}`;
+  // Ensure Homebrew and /usr/local/bin are reachable when DSH Desktop launches with minimal GUI PATH.
+  const currentPath = env.PATH ?? DEFAULT_PATH;
+  const parts = currentPath.split(delimiter).filter((entry) => entry.length > 0);
+  for (const dir of ['/usr/local/bin', '/opt/homebrew/bin']) {
+    if (!parts.includes(dir)) {
+      parts.unshift(dir);
+    }
   }
+  env.PATH = parts.join(delimiter);
 
   env.CODEX_PATH = options.codexPath;
   env.INITIAL_AGENT_MODE = options.initialAgentMode;

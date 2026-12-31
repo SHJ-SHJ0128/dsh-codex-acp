@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-acp",
-  "version": "0.1.5",
+  "version": "1.0.0",
   "description": "Connect a locally signed-in OpenAI Codex CLI to DeepSeek Harness via @agentclientprotocol/codex-acp (no API key setup, DSH approval routing, AgentTeams MCP bridge, and full token usage reporting).",
   "displayName": "Codex ACP",
   "type": "module",

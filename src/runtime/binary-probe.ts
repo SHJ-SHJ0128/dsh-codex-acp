@@ -3,12 +3,15 @@ import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync
 import { createRequire } from 'node:module';
 import { delimiter, dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { DEFAULT_PATH, redactSensitiveText } from './redact.js';
 
 const execFileAsync = promisify(execFile);
 
 export const MIN_CODEX_VERSION = '0.166.0';
 export const DEFAULT_CODEX_PATH = '/opt/homebrew/bin/codex';
 export const DEFAULT_CODEX_ACP_PATH = '/opt/homebrew/bin/codex-acp';
+const DEFAULT_PROBE_TIMEOUT_MS = 5000;
+const MAX_DIAG_OUTPUT_CHARS = 300;
 
 export interface BinaryProbeResult {
   configuredPath: string;
@@ -24,6 +27,22 @@ export interface ProbeExecutableOptions {
   bundledPackage?: string;
   bundledBinName?: string;
   bundledThroughPackage?: string;
+  timeoutMs?: number;
+  isElectron?: boolean;
+  execPath?: string;
+}
+
+export interface LaunchSpecOptions {
+  isElectron?: boolean;
+  execPath?: string;
+}
+
+export interface LaunchSpec {
+  command: string;
+  args: string[];
+  isNodeScript: boolean;
+  usedElectronRunAsNode: boolean;
+  envPatch: Record<string, string>;
 }
 
 export interface ProcessTreeEvidence {
@@ -138,6 +157,32 @@ export function resolveExecutablePath(
   throw new Error(`${label} does not exist at path: ${configuredPath}`);
 }
 
+export function resolveLaunchSpec(
+  executablePath: string,
+  args: string[] = [],
+  options?: LaunchSpecOptions,
+): LaunchSpec {
+  const isNodeScript = /\.(?:m|c)?js$/i.test(executablePath);
+  const isElectron = options?.isElectron ?? Boolean(process.versions.electron);
+  if (isNodeScript) {
+    const usedElectronRunAsNode = isElectron;
+    return {
+      command: options?.execPath ?? process.execPath,
+      args: [executablePath, ...args],
+      isNodeScript: true,
+      usedElectronRunAsNode,
+      envPatch: usedElectronRunAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {},
+    };
+  }
+  return {
+    command: executablePath,
+    args: [...args],
+    isNodeScript: false,
+    usedElectronRunAsNode: false,
+    envPatch: {},
+  };
+}
+
 export function buildProbeEnv(options: {
   pathEnv: string;
   homeEnv?: string;
@@ -154,6 +199,16 @@ export function buildProbeEnv(options: {
   return env;
 }
 
+function formatDiagOutput(raw: unknown): string {
+  if (typeof raw !== 'string') return '(empty output)';
+  const trimmed = raw.trim();
+  if (!trimmed) return '(empty output)';
+  const redacted = redactSensitiveText(trimmed);
+  return redacted.length > MAX_DIAG_OUTPUT_CHARS
+    ? `${redacted.slice(0, MAX_DIAG_OUTPUT_CHARS)}...(truncated)`
+    : redacted;
+}
+
 export async function probeExecutable(
   configuredPath: string,
   label: string,
@@ -161,17 +216,47 @@ export async function probeExecutable(
 ): Promise<BinaryProbeResult> {
   const resolvedPath = resolveExecutablePath(configuredPath, label, options);
   const realPath = realpathSync(resolvedPath);
-  const effectivePath = options?.pathEnv ?? process.env.PATH ?? '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin';
-  const isNodeScript = /\.(?:m|c)?js$/i.test(realPath);
-  const env = buildProbeEnv({ pathEnv: effectivePath, isNodeScript });
-  const { stdout, stderr } = await execFileAsync(
-    isNodeScript ? process.execPath : realPath,
-    isNodeScript ? [realPath, '--version'] : ['--version'],
-    {
-      timeout: 5000,
+  const effectivePath = options?.pathEnv ?? process.env.PATH ?? DEFAULT_PATH;
+  const launchSpec = resolveLaunchSpec(realPath, ['--version'], {
+    isElectron: options?.isElectron,
+    execPath: options?.execPath,
+  });
+  const env = buildProbeEnv({
+    pathEnv: effectivePath,
+    isNodeScript: launchSpec.isNodeScript,
+    isElectron: launchSpec.usedElectronRunAsNode,
+  });
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  let stdout = '';
+  let stderr = '';
+  try {
+    const res = await execFileAsync(launchSpec.command, launchSpec.args, {
+      timeout: timeoutMs,
       env,
-    },
-  );
+    });
+    stdout = res.stdout;
+    stderr = res.stderr;
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & {
+      signal?: NodeJS.Signals | null;
+      killed?: boolean;
+      stdout?: unknown;
+      stderr?: unknown;
+    };
+    const code = e?.code !== undefined ? String(e.code) : 'null';
+    const signal = e?.signal ?? 'null';
+    const killed = Boolean(e?.killed);
+    const outText = formatDiagOutput(e?.stdout);
+    const errText = formatDiagOutput(e?.stderr);
+    const reason = killed ? `timed out after ${timeoutMs}ms` : redactSensitiveText(e?.message ?? String(err));
+    throw new Error(
+      `Failed to probe ${label} "${realPath}" ` +
+        `(isNodeScript=${launchSpec.isNodeScript}, usedElectronRunAsNode=${launchSpec.usedElectronRunAsNode}, ` +
+        `code=${code}, signal=${signal}, killed=${killed}): ${reason}; ` +
+        `stdout=${outText}; stderr=${errText}`,
+      { cause: err },
+    );
+  }
   const rawVersionOutput = `${stdout}\n${stderr}`.trim();
   const parsed = parseSemver(stdout) ?? parseSemver(stderr);
   return {
