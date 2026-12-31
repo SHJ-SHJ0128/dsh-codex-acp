@@ -138,6 +138,22 @@ export function resolveExecutablePath(
   throw new Error(`${label} does not exist at path: ${configuredPath}`);
 }
 
+export function buildProbeEnv(options: {
+  pathEnv: string;
+  homeEnv?: string;
+  isNodeScript: boolean;
+  isElectron?: boolean;
+}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    PATH: options.pathEnv,
+    HOME: options.homeEnv ?? process.env.HOME ?? '/tmp',
+  };
+  if (options.isNodeScript && (options.isElectron ?? Boolean(process.versions.electron))) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  }
+  return env;
+}
+
 export async function probeExecutable(
   configuredPath: string,
   label: string,
@@ -147,19 +163,17 @@ export async function probeExecutable(
   const realPath = realpathSync(resolvedPath);
   const effectivePath = options?.pathEnv ?? process.env.PATH ?? '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin';
   const isNodeScript = /\.(?:m|c)?js$/i.test(realPath);
+  const env = buildProbeEnv({ pathEnv: effectivePath, isNodeScript });
   const { stdout, stderr } = await execFileAsync(
     isNodeScript ? process.execPath : realPath,
     isNodeScript ? [realPath, '--version'] : ['--version'],
     {
       timeout: 5000,
-      env: {
-        PATH: effectivePath,
-        HOME: process.env.HOME ?? '/tmp',
-      },
+      env,
     },
   );
   const rawVersionOutput = `${stdout}\n${stderr}`.trim();
-  const parsed = parseSemver(rawVersionOutput);
+  const parsed = parseSemver(stdout) ?? parseSemver(stderr);
   return {
     configuredPath,
     realPath,
@@ -178,7 +192,8 @@ export async function probeCodexBinary(
     ...options,
   });
   if (!result.version) {
-    throw new Error(`Unable to parse Codex CLI version from "${codexPath}": ${result.rawVersionOutput}`);
+    const detail = result.rawVersionOutput || '(empty output)';
+    throw new Error(`Unable to parse Codex CLI version from "${codexPath}": ${detail}`);
   }
   const parsed = parseSemver(result.version)!;
   const min = parseSemver(MIN_CODEX_VERSION)!;

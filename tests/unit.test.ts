@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  buildProbeEnv,
   findExecutableInPath,
   probeCodexBinary,
   probeExecutable,
@@ -176,5 +177,40 @@ describe('binary probe & PATH fallback', () => {
     });
     expect(codexResult.realPath).toBe(realpathSync(bundledCodex!));
     expect(codexResult.version).toBeTruthy();
+  });
+
+  it('sets ELECTRON_RUN_AS_NODE=1 when probing node scripts under Electron', () => {
+    const electronNodeEnv = buildProbeEnv({
+      pathEnv: '/usr/bin:/bin',
+      homeEnv: '/Users/tester',
+      isNodeScript: true,
+      isElectron: true,
+    });
+    expect(electronNodeEnv.ELECTRON_RUN_AS_NODE).toBe('1');
+    expect(electronNodeEnv.PATH).toBe('/usr/bin:/bin');
+    expect(electronNodeEnv.HOME).toBe('/Users/tester');
+
+    const plainNodeEnv = buildProbeEnv({
+      pathEnv: '/usr/bin:/bin',
+      homeEnv: '/Users/tester',
+      isNodeScript: true,
+      isElectron: false,
+    });
+    expect(plainNodeEnv.ELECTRON_RUN_AS_NODE).toBeUndefined();
+  });
+
+  it('prefers stdout version over stderr warnings containing semver strings', async () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'dsh-codex-acp-stderr-'));
+    tempDirs.push(binDir);
+    const filePath = join(binDir, 'codex');
+    writeFileSync(
+      filePath,
+      '#!/bin/sh\necho "WARNING: runtime 0.1.0 could not create PATH aliases" >&2\necho "codex-cli 0.169.0"\n',
+      'utf8',
+    );
+    chmodSync(filePath, 0o755);
+
+    const result = await probeCodexBinary(filePath, { defaultPath: filePath, pathEnv: binDir });
+    expect(result.version).toBe('0.169.0');
   });
 });

@@ -770,7 +770,7 @@ export class CodexAcpAdapter {
         'initialize',
         {
           protocolVersion: 1,
-          clientInfo: { name: 'dsh-codex-acp', version: '0.1.4' },
+          clientInfo: { name: 'dsh-codex-acp', version: '0.1.5' },
           clientCapabilities: {},
         },
         { timeoutMs: config.handshakeTimeoutMs },
