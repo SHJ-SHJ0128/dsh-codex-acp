@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createInterface } from 'node:readline';
-import { redactSensitiveText } from './redact.js';
+import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
+import { redactSensitiveText, sanitizeErrorMessage } from './redact.js';
 
 export interface JsonRpcErrorShape {
   code: number;
@@ -67,6 +67,8 @@ export class AcpRpcError extends Error {
 
 export class AcpClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private stdoutRl: ReadlineInterface | null = null;
+  private stderrRl: ReadlineInterface | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly stderrTail: string[] = [];
@@ -104,18 +106,26 @@ export class AcpClient {
     this.exitPromise = new Promise<void>((resolve) => {
       child.once('exit', (code, signal) => {
         this.exited = true;
+        this.closeReadlines();
         this.rejectAllPending(new Error(`codex-acp exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`));
         this.options.onExit?.({ code, signal });
         resolve();
       });
     });
 
+    child.stdin.on('error', (err) => {
+      const msg = sanitizeErrorMessage(err);
+      this.options.onLog?.('warn', `codex-acp stdin error: ${msg}`);
+      this.rejectAllPending(new Error(`codex-acp stdin error: ${msg}`));
+    });
+
     child.on('error', (err) => {
-      this.options.onLog?.('warn', `codex-acp process error: ${redactSensitiveText(err.message)}`);
+      this.options.onLog?.('warn', `codex-acp process error: ${sanitizeErrorMessage(err)}`);
       this.rejectAllPending(err);
     });
 
     const stdoutRl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    this.stdoutRl = stdoutRl;
     stdoutRl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -123,6 +133,7 @@ export class AcpClient {
     });
 
     const stderrRl = createInterface({ input: child.stderr, crlfDelay: Infinity });
+    this.stderrRl = stderrRl;
     stderrRl.on('line', (line) => {
       const redacted = redactSensitiveText(line);
       this.stderrTail.push(redacted);
@@ -186,24 +197,44 @@ export class AcpClient {
       });
 
       const payload = JSON.stringify({ jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) });
-      this.proc!.stdin.write(`${payload}\n`, 'utf8', (err) => {
-        if (err) {
-          const entry = this.pending.get(id);
-          if (entry) {
-            this.pending.delete(id);
-            clearTimeout(entry.timer);
-            cleanup();
-            reject(err);
-          }
+      const stdin = this.proc?.stdin;
+      if (!stdin || stdin.destroyed || !stdin.writable || stdin.writableEnded) {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          cleanup();
+          reject(new Error(`Cannot send ACP request "${method}": stdin is not writable`));
         }
-      });
+        return;
+      }
+      try {
+        stdin.write(`${payload}\n`, 'utf8', (err) => {
+          if (err) {
+            const entry = this.pending.get(id);
+            if (entry) {
+              this.pending.delete(id);
+              clearTimeout(entry.timer);
+              cleanup();
+              reject(err);
+            }
+          }
+        });
+      } catch (err) {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
     });
   }
 
   notify(method: string, params?: unknown): void {
-    if (!this.proc || this.exited || this.disposed) return;
     const payload = JSON.stringify({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) });
-    this.proc.stdin.write(`${payload}\n`, 'utf8');
+    this.writeRaw(payload);
   }
 
   async dispose(): Promise<void> {
@@ -214,6 +245,7 @@ export class AcpClient {
     this.disposed = true;
     const proc = this.proc;
     if (!proc || this.exited) {
+      this.closeReadlines();
       this.rejectAllPending(new Error('AcpClient disposed'));
       return;
     }
@@ -227,10 +259,12 @@ export class AcpClient {
 
     const exitedInGrace = await Promise.race([
       this.exitPromise!.then(() => true),
-      new Promise<boolean>((r) => setTimeout(() => r(false), Math.min(graceMs, 2000))),
+      new Promise<boolean>((r) => setTimeout(() => r(false), graceMs)),
     ]);
 
     if (!exitedInGrace && !this.exited) {
+      // Signal the direct child process (detached process groups are avoided here
+      // to preserve host/test signal semantics and avoid breaking existing lifecycle tests).
       try {
         proc.kill('SIGTERM');
       } catch {
@@ -250,7 +284,37 @@ export class AcpClient {
       }
     }
 
+    this.closeReadlines();
     this.rejectAllPending(new Error('AcpClient disposed'));
+  }
+
+  private closeReadlines(): void {
+    if (this.stdoutRl) {
+      this.stdoutRl.close();
+      this.stdoutRl = null;
+    }
+    if (this.stderrRl) {
+      this.stderrRl.close();
+      this.stderrRl = null;
+    }
+  }
+
+  private writeRaw(payload: string): boolean {
+    const stdin = this.proc?.stdin;
+    if (!stdin || this.exited || this.disposed || stdin.destroyed || !stdin.writable || stdin.writableEnded) {
+      return false;
+    }
+    try {
+      stdin.write(`${payload}\n`, 'utf8', (err) => {
+        if (err) {
+          this.options.onLog?.('warn', `codex-acp stdin write failed: ${sanitizeErrorMessage(err)}`);
+        }
+      });
+      return true;
+    } catch (err) {
+      this.options.onLog?.('warn', `codex-acp stdin write threw: ${sanitizeErrorMessage(err)}`);
+      return false;
+    }
   }
 
   private rejectAllPending(err: Error): void {
@@ -316,7 +380,7 @@ export class AcpClient {
             : { outcome: { outcome: 'cancelled' } };
         }
       } catch (err) {
-        this.options.onLog?.('warn', `Permission handler failed closed: ${err instanceof Error ? err.message : String(err)}`);
+        this.options.onLog?.('warn', `Permission handler failed closed: ${sanitizeErrorMessage(err)}`);
         response = { outcome: { outcome: 'cancelled' } };
       }
       this.sendResponse(id, response);
@@ -327,12 +391,10 @@ export class AcpClient {
   }
 
   private sendResponse(id: number | string, result: unknown): void {
-    if (!this.proc || this.exited || this.disposed) return;
-    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`, 'utf8');
+    this.writeRaw(JSON.stringify({ jsonrpc: '2.0', id, result }));
   }
 
   private sendError(id: number | string, code: number, message: string): void {
-    if (!this.proc || this.exited || this.disposed) return;
-    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } })}\n`, 'utf8');
+    this.writeRaw(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }));
   }
 }

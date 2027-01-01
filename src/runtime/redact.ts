@@ -23,8 +23,50 @@ export function redactSensitiveText(input: string): string {
   return input
     .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]+/gi, '$1[REDACTED]')
     .replace(/(sk-[A-Za-z0-9_-]{8,})/g, '[REDACTED_KEY]')
-    .replace(/("(?:access_token|refresh_token|id_token|api_key|apiKey|token|authorization|secret)"\s*:\s*")[^"]*"/gi, '$1[REDACTED]"')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{16,})\b/g, '[REDACTED_KEY]')
+    .replace(/\b(AKIA[0-9A-Z]{16})\b/g, '[REDACTED_KEY]')
+    .replace(/\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g, '[REDACTED_JWT]')
+    .replace(/(\bx-api-key\s*[:=]\s*)(["'])(?:\\.|(?!\2).)*\2/gi, '$1$2[REDACTED]$2')
+    .replace(/(\bx-api-key\s*[:=]\s*)[^\s,"';}]+/gi, '$1[REDACTED]')
+    .replace(/(\b(?:set-cookie|cookie)\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]')
+    .replace(
+      /([?&](?:access_token|refresh_token|id_token|api_key|apikey|token|password|passwd|secret)=)[^&#\s]+/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /("(?:access_token|refresh_token|id_token|api_key|apiKey|token|authorization|secret|password|passwd|x-api-key|cookie|set-cookie)"\s*:\s*")[^"]*"/gi,
+      '$1[REDACTED]"',
+    )
+    .replace(
+      /(^|[\s,{])((?:access_token|refresh_token|id_token|api_key|apiKey|token|password|passwd|secret)\s*[:=]\s*)(["'])(?:\\.|(?!\3).)*\3/gi,
+      '$1$2$3[REDACTED]$3',
+    )
+    .replace(
+      /(^|[\s,{])((?:access_token|refresh_token|id_token|api_key|apiKey|token|password|passwd|secret)\s*[:=]\s*)([^\s,"'}\]]+)/gi,
+      '$1$2[REDACTED]',
+    )
     .replace(/((?:CODEX_API_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|AUTHORIZATION)=)[^\s]+/gi, '$1[REDACTED]');
+}
+
+export function sanitizeErrorMessage(err: unknown, maxLength = 500): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = redactSensitiveText(raw);
+  return redacted.length > maxLength ? `${redacted.slice(0, maxLength)}...(truncated)` : redacted;
+}
+
+export function redactHomePath(input: string): string {
+  return input
+    .replace(/\/Users\/[^/\s"')\]]+/g, '~')
+    .replace(/\/home\/[^/\s"')\]]+/g, '~')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"')\]]+/g, '~');
+}
+
+export function redactEmails(input: string): string {
+  return input.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]');
+}
+
+export function redactForDiagnostics(input: string): string {
+  return redactHomePath(redactEmails(redactSensitiveText(input)));
 }
 
 export function buildSanitizedEnv(options: {

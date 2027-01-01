@@ -3,12 +3,14 @@ import { createRequire } from 'node:module';
 import type {
   ContentBlock,
   GenerateOptions,
+  ImageAttachmentRef,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
   Message,
   PreparedAdapterCall,
   StreamChunk,
+  StoredImageAttachment,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm';
 import {
@@ -28,7 +30,7 @@ import {
   type BinaryProbeResult,
   type ProcessTreeEvidence,
 } from '../runtime/binary-probe.js';
-import { buildSanitizedEnv, redactSensitiveText } from '../runtime/redact.js';
+import { buildSanitizedEnv, redactSensitiveText, sanitizeErrorMessage } from '../runtime/redact.js';
 import type { CodexAcpPluginConfig } from '../settings.js';
 import {
   CODEX_ACP_PROVIDER_ID,
@@ -55,6 +57,25 @@ const PKG_VERSION: string = (() => {
   }
 })();
 
+const CATALOG_TTL_MS = 10 * 60 * 1000;
+export const MAX_PROMPT_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export type AcpPromptContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string; uri?: string };
+
+export interface AcpPromptCapabilities {
+  image?: boolean;
+  embeddedContext?: boolean;
+}
+
+export interface CodexAcpQuotaState {
+  available: boolean;
+  data?: unknown;
+  reason?: string;
+  updatedAt?: number;
+}
+
 export interface CodexAcpDiagnostics {
   connected: boolean;
   acpPid?: number;
@@ -62,7 +83,9 @@ export interface CodexAcpDiagnostics {
   codexAcpProbe?: BinaryProbeResult;
   processTree?: ProcessTreeEvidence;
   agentInfo?: { name?: string; version?: string };
-  quota: { available: boolean; data?: unknown; reason?: string };
+  promptCapabilities?: AcpPromptCapabilities;
+  quota: CodexAcpQuotaState;
+  lastError?: string;
   activeSessions: number;
   sessions: Array<{
     dshSessionId: string;
@@ -70,6 +93,7 @@ export interface CodexAcpDiagnostics {
     model: string;
     syncedMessageCount: number;
     broken: boolean;
+    brokenReason?: string;
     inFlight: boolean;
   }>;
   recentPermissionDecisions: ReturnType<DshApprovalPermissionHandler['recentDecisions']['slice']>;
@@ -80,6 +104,8 @@ export interface CodexAcpAdapterHostHooks {
   resolveAgent?: (dshSessionId: string) => { readonly id: string } | undefined;
   resolveCwd?: (dshSessionId: string) => string | undefined;
   resolveMemberLabel?: (dshSessionId: string) => string | undefined;
+  readImageAttachment?: (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>;
+  resolveImageHostPath?: (ref: ImageAttachmentRef) => string | undefined;
 }
 
 interface ActiveTurnState {
@@ -102,6 +128,8 @@ interface ActiveTurnState {
   pausedForToolCall: boolean;
   bridgeAllowedTools: Set<string>;
   observedMcpToolCalls: Map<string, ObservedMcpToolCall>;
+  consumedMcpToolCalls: Set<string>;
+  nativeToolProgress: Map<string, { title: string; status: string }>;
   promptPromise: Promise<void>;
   inactivityTimer: NodeJS.Timeout;
   bindSignal: (signal?: AbortSignal) => void;
@@ -182,34 +210,169 @@ function extractTextFromMessage(msg: Message): string {
   return parts.join('\n');
 }
 
-function buildIncrementalPromptParts(messages: Message[], syncedCount: number): Array<{ type: 'text'; text: string }> {
+function formatNativeToolStatus(status: string): string {
+  switch (status) {
+    case 'pending':
+      return '准备中';
+    case 'in_progress':
+      return '运行中';
+    case 'completed':
+      return '已完成';
+    case 'failed':
+      return '失败';
+    default:
+      return '执行中';
+  }
+}
+
+export interface BuildPromptPartsOptions {
+  supportsImage?: boolean;
+  maxImageBytes?: number;
+  signal?: AbortSignal;
+  readImageAttachment?: (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>;
+  resolveImageHostPath?: (ref: ImageAttachmentRef) => string | undefined;
+}
+
+function imageDisplayLabel(ref?: ImageAttachmentRef): string {
+  if (ref && typeof ref.name === 'string' && ref.name.trim()) return ref.name.trim();
+  if (ref && typeof ref.attachmentId === 'string' && ref.attachmentId.trim()) return ref.attachmentId.trim();
+  return 'image';
+}
+
+export async function buildIncrementalPromptParts(
+  messages: Message[],
+  syncedCount: number,
+  options: BuildPromptPartsOptions = {},
+): Promise<AcpPromptContentBlock[]> {
   const delta = messages.slice(syncedCount);
   const nonSystem = delta.filter((m) => m.role !== 'system' && m.role !== 'assistant');
-  const text = nonSystem
-    .map((m) => {
-      const body = extractTextFromMessage(m);
-      if (m.role === 'tool') {
-        return `[Tool Result (${m.toolCallId ?? 'unknown'})${m.isError ? ' ERROR' : ''}]:\n${body}`;
-      }
-      if (m.role === 'developer') {
-        return `[Developer]:\n${body}`;
-      }
-      return body;
-    })
-    .filter((t) => t.trim().length > 0)
-    .join('\n\n');
+  const supportsImage = options.supportsImage === true;
+  const maxImageBytes = options.maxImageBytes ?? MAX_PROMPT_IMAGE_BYTES;
+  const parts: AcpPromptContentBlock[] = [];
+  let pendingTextChunks: string[] = [];
 
-  return text ? [{ type: 'text', text }] : [];
+  const flushText = () => {
+    const joined = pendingTextChunks.filter((t) => t.trim().length > 0).join('\n\n');
+    pendingTextChunks = [];
+    if (joined) parts.push({ type: 'text', text: joined });
+  };
+
+  for (const m of nonSystem) {
+    if (m.role === 'tool') {
+      const body = extractTextFromMessage(m);
+      if (body.trim().length > 0) {
+        pendingTextChunks.push(`[Tool Result (${m.toolCallId ?? 'unknown'})${m.isError ? ' ERROR' : ''}]:\n${body}`);
+      }
+      continue;
+    }
+    if (m.role === 'developer') {
+      const body = extractTextFromMessage(m);
+      if (body.trim().length > 0) {
+        pendingTextChunks.push(`[Developer]:\n${body}`);
+      }
+      continue;
+    }
+    if (typeof m.content === 'string') {
+      if (m.content.trim().length > 0) pendingTextChunks.push(m.content);
+      continue;
+    }
+    if (!Array.isArray(m.content)) continue;
+
+    const inlineTexts: string[] = [];
+    const flushInline = () => {
+      const joined = inlineTexts.join('\n');
+      inlineTexts.length = 0;
+      if (joined.trim().length > 0) pendingTextChunks.push(joined);
+    };
+
+    for (const block of m.content) {
+      if (block.type === 'text' && typeof block.text === 'string') {
+        inlineTexts.push(block.text);
+      } else if (block.type === 'tool-call' && typeof block.name === 'string') {
+        inlineTexts.push(`[Tool Call ${block.name}]`);
+      } else if (block.type === 'image') {
+        const ref = block.attachment;
+        const label = imageDisplayLabel(ref);
+        if (block.offloaded === true) {
+          let hostPath: string | undefined;
+          if (ref && options.resolveImageHostPath) {
+            try {
+              hostPath = options.resolveImageHostPath(ref);
+            } catch {
+              hostPath = undefined;
+            }
+          }
+          inlineTexts.push(
+            hostPath
+              ? `[Offloaded image: ${label} (read-only path: ${hostPath})]`
+              : `[Offloaded image: ${label}]`,
+          );
+          continue;
+        }
+        if (!supportsImage) {
+          inlineTexts.push(`[Image omitted: ${label} (current ACP agent does not support image input)]`);
+          continue;
+        }
+        if (!ref || !options.readImageAttachment) {
+          inlineTexts.push(`[Image unavailable: ${label} (attachment reader not available)]`);
+          continue;
+        }
+        if (typeof ref.bytes === 'number' && ref.bytes > maxImageBytes) {
+          inlineTexts.push(`[Image omitted: ${label} exceeds max size (${maxImageBytes} bytes)]`);
+          continue;
+        }
+        const declaredMime = typeof ref.mediaType === 'string' ? ref.mediaType.trim() : '';
+        if (!/^image\/[\w.+-]+$/i.test(declaredMime)) {
+          inlineTexts.push(`[Image omitted: ${label} has unsupported media type (${declaredMime || 'unknown'})]`);
+          continue;
+        }
+        try {
+          const stored = await options.readImageAttachment(ref, options.signal);
+          const bytes = stored?.data;
+          if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+            inlineTexts.push(`[Image unavailable: ${label} (empty image data)]`);
+            continue;
+          }
+          if (bytes.byteLength > maxImageBytes) {
+            inlineTexts.push(`[Image omitted: ${label} exceeds max size (${maxImageBytes} bytes)]`);
+            continue;
+          }
+          const effectiveMime = stored.ref?.mediaType && /^image\/[\w.+-]+$/i.test(stored.ref.mediaType)
+            ? stored.ref.mediaType
+            : declaredMime;
+          flushInline();
+          flushText();
+          parts.push({
+            type: 'image',
+            data: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
+            mimeType: effectiveMime,
+          });
+        } catch (err) {
+          inlineTexts.push(`[Image unavailable: ${label} (${sanitizeErrorMessage(err, 160)})]`);
+        }
+      }
+    }
+    flushInline();
+  }
+  flushText();
+
+  return parts;
 }
 
 export class CodexAcpAdapter {
   private client: AcpClient | null = null;
   private initPromise: Promise<void> | null = null;
   private catalog: DiscoveredCatalog | null = null;
+  private catalogFetchedAt = 0;
+  private catalogFingerprint = '';
+  private catalogPromise: Promise<DiscoveredCatalog> | null = null;
   private codexProbe?: BinaryProbeResult;
   private codexAcpProbe?: BinaryProbeResult;
   private agentInfo?: { name?: string; version?: string };
-  private latestQuota: { available: boolean; data?: unknown; reason?: string } = {
+  private promptCapabilities?: AcpPromptCapabilities;
+  private lastError?: string;
+  private lastErrorFromCatalog = false;
+  private latestQuota: CodexAcpQuotaState = {
     available: false,
     reason: 'Not queried yet',
   };
@@ -240,6 +403,11 @@ export class CodexAcpAdapter {
           signal: turn.signal,
           bridgeAllowedTools: turn.bridgeAllowedTools,
           getObservedMcpToolCall: (toolCallId) => turn.observedMcpToolCalls.get(toolCallId),
+          consumeObservedMcpToolCall: (toolCallId) => {
+            if (turn.consumedMcpToolCalls.has(toolCallId)) return false;
+            turn.consumedMcpToolCalls.add(toolCallId);
+            return true;
+          },
         };
       },
       getTimeoutMs: () => this.getConfig().approvalTimeoutMs,
@@ -274,7 +442,74 @@ export class CodexAcpAdapter {
 
   async refreshCatalog(): Promise<DiscoveredCatalog> {
     this.catalog = null;
+    this.catalogFetchedAt = 0;
+    this.catalogPromise = null;
     return this.ensureCatalog();
+  }
+
+  async refreshQuota(): Promise<CodexAcpQuotaState> {
+    try {
+      await this.ensureConnected();
+      const quota = await this.client!.request('quota/status', {}, { timeoutMs: 5000 });
+      const now = Date.now();
+      this.latestQuota = quota
+        ? { available: true, data: quota, updatedAt: now }
+        : { available: false, reason: 'Empty quota response', updatedAt: now };
+      return this.latestQuota;
+    } catch (err) {
+      const reason = sanitizeErrorMessage(err);
+      this.lastError = reason;
+      this.latestQuota = { available: false, reason, updatedAt: Date.now() };
+      return this.latestQuota;
+    }
+  }
+
+  async reconnect(): Promise<void> {
+    if (this.disposed) {
+      throw new Error('CodexAcpAdapter is disposed');
+    }
+    const active = this.sessionStore.list().find((s) => s.inFlight);
+    if (active) {
+      throw new Error(`Cannot reconnect while session "${active.dshSessionId}" has an in-flight turn`);
+    }
+    this.sessionStore.markAllBroken('Reconnected to codex-acp; reset session to continue');
+    if (this.client) {
+      const oldClient = this.client;
+      this.client = null;
+      await oldClient.dispose();
+    }
+    this.catalog = null;
+    this.catalogFetchedAt = 0;
+    this.catalogPromise = null;
+    this.promptCapabilities = undefined;
+    this.lastError = undefined;
+    await this.ensureConnected();
+    await this.refreshCatalog();
+  }
+
+  async resetSession(dshSessionId: string): Promise<{ reset: boolean; previousState: 'broken' | 'idle' | 'missing' }> {
+    const existing = this.sessionStore.get(dshSessionId);
+    if (existing?.inFlight) {
+      throw new Error(
+        `Cannot reset session "${dshSessionId}" while a turn is in-flight; abort or wait for it to finish first`,
+      );
+    }
+    const previousState: 'broken' | 'idle' | 'missing' = !existing
+      ? 'missing'
+      : existing.broken
+        ? 'broken'
+        : 'idle';
+    const previousAcpSessionId = existing?.acpSessionId;
+    this.sessionStore.delete(dshSessionId);
+    this.mcpBridge.clearScope(dshSessionId, 'Session reset by user');
+    if (previousAcpSessionId && this.client?.isAlive) {
+      try {
+        await this.client.request('session/close', { sessionId: previousAcpSessionId }, { timeoutMs: 5000 });
+      } catch {
+        // best-effort close
+      }
+    }
+    return { reset: true, previousState };
   }
 
   getAcpSessionId(dshSessionId: string): string | undefined {
@@ -283,7 +518,16 @@ export class CodexAcpAdapter {
 
   async getDiagnostics(): Promise<CodexAcpDiagnostics> {
     const pid = this.client?.pid;
-    const processTree = pid && this.client?.isAlive ? await collectProcessTreeEvidence(pid) : undefined;
+    const rawProcessTree = pid && this.client?.isAlive ? await collectProcessTreeEvidence(pid) : undefined;
+    const processTree = rawProcessTree
+      ? {
+          ...rawProcessTree,
+          processes: rawProcessTree.processes.map((p) => ({
+            ...p,
+            command: redactSensitiveText(p.command),
+          })),
+        }
+      : undefined;
     const list = this.sessionStore.list();
     return {
       connected: Boolean(this.client?.isAlive),
@@ -292,7 +536,9 @@ export class CodexAcpAdapter {
       ...(this.codexAcpProbe ? { codexAcpProbe: this.codexAcpProbe } : {}),
       ...(processTree ? { processTree } : {}),
       ...(this.agentInfo ? { agentInfo: this.agentInfo } : {}),
+      ...(this.promptCapabilities ? { promptCapabilities: this.promptCapabilities } : {}),
       quota: this.latestQuota,
+      ...(this.lastError ? { lastError: this.lastError } : {}),
       activeSessions: list.length,
       sessions: list.map((s) => ({
         dshSessionId: s.dshSessionId,
@@ -300,6 +546,7 @@ export class CodexAcpAdapter {
         model: s.model,
         syncedMessageCount: s.syncedMessageCount,
         broken: s.broken,
+        ...(s.brokenReason ? { brokenReason: sanitizeErrorMessage(s.brokenReason, 240) } : {}),
         inFlight: s.inFlight,
       })),
       recentPermissionDecisions: this.permissionHandler.recentDecisions.slice(-10),
@@ -344,7 +591,9 @@ export class CodexAcpAdapter {
     const agentTeamsTools = filterAgentTeamsTools(options.tools);
 
     let mapping = existing;
+    let isNewMapping = false;
     if (!mapping || options.messages.length < mapping.syncedMessageCount) {
+      isNewMapping = true;
       const mcpServers: Array<Record<string, unknown>> = [];
       if (agentTeamsTools.length > 0) {
         const endpoint = await this.mcpBridge.registerScope(dshSessionId, agentTeamsTools, (call) => {
@@ -361,13 +610,19 @@ export class CodexAcpAdapter {
         });
       }
 
-      const setup = await client.request<AcpSessionSetupPayload & { sessionId: string }>(
-        'session/new',
-        { cwd, mcpServers },
-        { timeoutMs: config.handshakeTimeoutMs, signal: options.signal },
-      );
-      if (!setup?.sessionId) {
-        throw new Error('codex-acp session/new did not return a sessionId');
+      let setup: AcpSessionSetupPayload & { sessionId: string };
+      try {
+        setup = await client.request<AcpSessionSetupPayload & { sessionId: string }>(
+          'session/new',
+          { cwd, mcpServers },
+          { timeoutMs: config.handshakeTimeoutMs, signal: options.signal },
+        );
+        if (!setup?.sessionId) {
+          throw new Error('codex-acp session/new did not return a sessionId');
+        }
+      } catch (err) {
+        this.mcpBridge.clearScope(dshSessionId, 'Session creation failed');
+        throw err;
       }
       mapping = {
         dshSessionId,
@@ -380,25 +635,61 @@ export class CodexAcpAdapter {
       };
       this.sessionStore.set(mapping);
 
-      await this.applySessionConfig(client, mapping, options.model, options.reasoningEffort, config.requestTimeoutMs, options.signal);
+      try {
+        await this.applySessionConfig(client, mapping, options.model, options.reasoningEffort, config.requestTimeoutMs, options.signal);
+      } catch (err) {
+        mapping.inFlight = false;
+        if (mapping.syncedMessageCount === 0) {
+          this.sessionStore.delete(dshSessionId);
+          this.mcpBridge.clearScope(dshSessionId, 'Session configuration failed');
+        }
+        throw err;
+      }
     } else {
       mapping.inFlight = true;
-      if (agentTeamsTools.length > 0) {
-        await this.mcpBridge.registerScope(dshSessionId, agentTeamsTools, (call) => {
-          const turn = this.activeTurns.get(mapping!.acpSessionId);
-          if (turn) {
-            this.handleParkedToolCall(turn, call);
-          }
-        });
-      }
-      if (mapping.model !== options.model || mapping.reasoningEffort !== options.reasoningEffort) {
-        await this.applySessionConfig(client, mapping, options.model, options.reasoningEffort, config.requestTimeoutMs, options.signal);
+      try {
+        if (agentTeamsTools.length > 0) {
+          await this.mcpBridge.registerScope(dshSessionId, agentTeamsTools, (call) => {
+            const turn = this.activeTurns.get(mapping!.acpSessionId);
+            if (turn) {
+              this.handleParkedToolCall(turn, call);
+            }
+          });
+        }
+        if (mapping.model !== options.model || mapping.reasoningEffort !== options.reasoningEffort) {
+          await this.applySessionConfig(client, mapping, options.model, options.reasoningEffort, config.requestTimeoutMs, options.signal);
+        }
+      } catch (err) {
+        mapping.inFlight = false;
+        throw err;
       }
     }
 
-    const promptParts = buildIncrementalPromptParts(options.messages, mapping.syncedMessageCount);
+    let promptParts: AcpPromptContentBlock[];
+    try {
+      promptParts = await buildIncrementalPromptParts(options.messages, mapping.syncedMessageCount, {
+        supportsImage: this.promptCapabilities?.image === true,
+        signal: options.signal,
+        readImageAttachment: this.hostHooks.readImageAttachment,
+        resolveImageHostPath: this.hostHooks.resolveImageHostPath,
+      });
+    } catch (err) {
+      mapping.inFlight = false;
+      if (isNewMapping && mapping.syncedMessageCount === 0) {
+        this.sessionStore.delete(dshSessionId);
+        this.mcpBridge.clearScope(dshSessionId, 'Prompt assembly failed');
+      }
+      throw err;
+    }
+    if (options.signal?.aborted) {
+      mapping.inFlight = false;
+      this.cleanupEphemeralSession(dshSessionId);
+      yield { type: 'finish', reason: 'aborted' };
+      return;
+    }
     if (promptParts.length === 0) {
       mapping.inFlight = false;
+      this.cleanupEphemeralSession(dshSessionId);
       yield { type: 'finish', reason: 'stop' };
       return;
     }
@@ -423,7 +714,7 @@ export class CodexAcpAdapter {
     acpSessionId: string,
     dshSessionId: string,
     cwd: string,
-    promptParts: Array<{ type: 'text'; text: string }>,
+    promptParts: AcpPromptContentBlock[],
     promptTimeoutMs: number,
     bridgeAllowedToolNames: readonly string[],
   ): ActiveTurnState {
@@ -445,6 +736,8 @@ export class CodexAcpAdapter {
       pausedForToolCall: false,
       bridgeAllowedTools: new Set(bridgeAllowedToolNames),
       observedMcpToolCalls: new Map(),
+      consumedMcpToolCalls: new Set(),
+      nativeToolProgress: new Map(),
       promptPromise: Promise.resolve(),
       inactivityTimer: undefined as unknown as NodeJS.Timeout,
       bindSignal: () => {},
@@ -643,6 +936,7 @@ export class CodexAcpAdapter {
         mapping.inFlight = false;
         this.activeTurns.delete(turn.acpSessionId);
         turn.cleanup();
+        this.cleanupEphemeralSession(turn.dshSessionId);
         yield { type: 'finish', reason: 'aborted' };
         return;
       }
@@ -654,13 +948,29 @@ export class CodexAcpAdapter {
       mapping.inFlight = false;
       this.activeTurns.delete(turn.acpSessionId);
       turn.cleanup();
+      this.cleanupEphemeralSession(turn.dshSessionId);
       yield { type: 'finish', reason: 'stop' };
     } catch (err) {
       mapping.inFlight = false;
       this.activeTurns.delete(turn.acpSessionId);
       turn.cleanup();
+      this.cleanupEphemeralSession(turn.dshSessionId);
       throw err;
     }
+  }
+
+  private cleanupEphemeralSession(dshSessionId: string): void {
+    if (!dshSessionId.startsWith('ephemeral-')) return;
+    this.mcpBridge.clearScope(dshSessionId, 'Ephemeral session ended');
+    this.sessionStore.delete(dshSessionId);
+  }
+
+  private computeCatalogFingerprint(config: CodexAcpPluginConfig): string {
+    return JSON.stringify({
+      codexPath: config.codexPath,
+      codexAcpPath: config.codexAcpPath,
+      extraArgs: config.extraArgs,
+    });
   }
 
   async dispose(): Promise<void> {
@@ -678,25 +988,64 @@ export class CodexAcpAdapter {
   }
 
   private async ensureCatalog(): Promise<DiscoveredCatalog> {
-    if (this.catalog) return this.catalog;
-    await this.ensureConnected();
     const config = this.getConfig();
-    const setup = await this.client!.request<AcpSessionSetupPayload & { sessionId?: string }>(
-      'session/new',
-      { cwd: process.cwd(), mcpServers: [] },
-      { timeoutMs: config.handshakeTimeoutMs },
-    );
-    const parsed = parseCatalogFromSessionSetup(setup);
-    this.catalog = parsed;
+    const fingerprint = this.computeCatalogFingerprint(config);
+    if (
+      this.catalog &&
+      this.catalogFingerprint === fingerprint &&
+      Date.now() - this.catalogFetchedAt < CATALOG_TTL_MS
+    ) {
+      return this.catalog;
+    }
+    if (this.catalogPromise && this.catalogFingerprint === fingerprint) {
+      return this.catalogPromise;
+    }
 
-    if (setup?.sessionId) {
+    this.catalog = null;
+    this.catalogFingerprint = fingerprint;
+    const pending = (async () => {
       try {
-        await this.client!.request('session/close', { sessionId: setup.sessionId }, { timeoutMs: 5000 });
-      } catch {
-        // best-effort close of temporary discovery session
+        await this.ensureConnected();
+        const setup = await this.client!.request<AcpSessionSetupPayload & { sessionId?: string }>(
+          'session/new',
+          { cwd: process.cwd(), mcpServers: [] },
+          { timeoutMs: config.handshakeTimeoutMs },
+        );
+        const parsed = parseCatalogFromSessionSetup(setup, {
+          supportsImage: this.promptCapabilities?.image === true,
+        });
+        if (this.catalogFingerprint === fingerprint) {
+          this.catalog = parsed;
+          this.catalogFetchedAt = Date.now();
+        }
+        if (this.lastErrorFromCatalog) {
+          this.lastError = undefined;
+          this.lastErrorFromCatalog = false;
+        }
+
+        if (setup?.sessionId) {
+          try {
+            await this.client!.request('session/close', { sessionId: setup.sessionId }, { timeoutMs: 5000 });
+          } catch {
+            // best-effort close of temporary discovery session
+          }
+        }
+        return parsed;
+      } catch (err) {
+        this.lastError = sanitizeErrorMessage(err);
+        this.lastErrorFromCatalog = true;
+        throw err;
+      }
+    })();
+
+    this.catalogPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.catalogPromise === pending) {
+        this.catalogPromise = null;
       }
     }
-    return parsed;
   }
 
   private async applySessionConfig(
@@ -732,19 +1081,24 @@ export class CodexAcpAdapter {
     this.initPromise = (async () => {
       const config = this.getConfig();
       if (!this.clientFactory) {
-        this.codexProbe = await probeCodexBinary(config.codexPath, {
-          fallbackBinaryName: 'codex',
-          defaultPath: DEFAULT_CODEX_PATH,
-          bundledPackage: '@openai/codex',
-          bundledBinName: 'codex',
-          bundledThroughPackage: '@agentclientprotocol/codex-acp',
-        });
-        this.codexAcpProbe = await probeExecutable(config.codexAcpPath, 'codexAcpPath', {
-          fallbackBinaryName: 'codex-acp',
-          defaultPath: DEFAULT_CODEX_ACP_PATH,
-          bundledPackage: '@agentclientprotocol/codex-acp',
-          bundledBinName: 'codex-acp',
-        });
+        try {
+          this.codexProbe = await probeCodexBinary(config.codexPath, {
+            fallbackBinaryName: 'codex',
+            defaultPath: DEFAULT_CODEX_PATH,
+            bundledPackage: '@openai/codex',
+            bundledBinName: 'codex',
+            bundledThroughPackage: '@agentclientprotocol/codex-acp',
+          });
+          this.codexAcpProbe = await probeExecutable(config.codexAcpPath, 'codexAcpPath', {
+            fallbackBinaryName: 'codex-acp',
+            defaultPath: DEFAULT_CODEX_ACP_PATH,
+            bundledPackage: '@agentclientprotocol/codex-acp',
+            bundledBinName: 'codex-acp',
+          });
+        } catch (err) {
+          this.lastError = sanitizeErrorMessage(err);
+          throw err;
+        }
       }
 
       const launchSpec = resolveLaunchSpec(
@@ -767,7 +1121,7 @@ export class CodexAcpAdapter {
         cancelGraceMs: config.cancelGraceMs,
         onSessionUpdate: (params) => this.handleSessionUpdate(params),
         onQuotaUpdate: (params) => {
-          this.latestQuota = { available: true, data: params };
+          this.latestQuota = { available: true, data: params, updatedAt: Date.now() };
         },
         onPermissionRequest: (req: AcpPermissionRequest): Promise<AcpPermissionResponse> =>
           this.permissionHandler.handle(req),
@@ -785,26 +1139,47 @@ export class CodexAcpAdapter {
       const client = this.clientFactory ? this.clientFactory(opts) : new AcpClient(opts);
       client.start();
 
-      const initRes = await client.request<{ agentInfo?: { name?: string; version?: string } }>(
-        'initialize',
-        {
-          protocolVersion: 1,
-          clientInfo: { name: 'dsh-codex-acp', version: PKG_VERSION },
-          clientCapabilities: {},
-        },
-        { timeoutMs: config.handshakeTimeoutMs },
-      );
+      let initRes: {
+        agentInfo?: { name?: string; version?: string };
+        agentCapabilities?: { promptCapabilities?: AcpPromptCapabilities };
+      };
+      try {
+        initRes = await client.request(
+          'initialize',
+          {
+            protocolVersion: 1,
+            clientInfo: { name: 'dsh-codex-acp', version: PKG_VERSION },
+            clientCapabilities: {},
+          },
+          { timeoutMs: config.handshakeTimeoutMs },
+        );
+      } catch (err) {
+        this.lastError = sanitizeErrorMessage(err);
+        throw err;
+      }
 
       this.agentInfo = initRes?.agentInfo;
+      const pc = initRes?.agentCapabilities?.promptCapabilities;
+      this.promptCapabilities = pc && typeof pc === 'object'
+        ? {
+            ...(typeof pc.image === 'boolean' ? { image: pc.image } : {}),
+            ...(typeof pc.embeddedContext === 'boolean' ? { embeddedContext: pc.embeddedContext } : {}),
+          }
+        : undefined;
+      this.lastError = undefined;
+      this.lastErrorFromCatalog = false;
       this.client = client;
 
       try {
         const quota = await client.request('quota/status', {}, { timeoutMs: 5000 });
-        this.latestQuota = quota ? { available: true, data: quota } : { available: false, reason: 'Empty quota response' };
+        this.latestQuota = quota
+          ? { available: true, data: quota, updatedAt: Date.now() }
+          : { available: false, reason: 'Empty quota response', updatedAt: Date.now() };
       } catch (err) {
         this.latestQuota = {
           available: false,
-          reason: err instanceof Error ? err.message : 'Quota unavailable',
+          reason: sanitizeErrorMessage(err),
+          updatedAt: Date.now(),
         };
       }
     })();
@@ -858,10 +1233,56 @@ export class CodexAcpAdapter {
         (update.input && typeof update.input === 'object' ? update.input : undefined);
       const rec = rawInput as Record<string, unknown> | undefined;
       if (toolCallId && rec && typeof rec.server === 'string' && typeof rec.tool === 'string') {
-        turn.observedMcpToolCalls.set(toolCallId, {
-          server: rec.server,
-          tool: rec.tool,
-        });
+        const existing = turn.observedMcpToolCalls.get(toolCallId);
+        if (existing) {
+          if (existing.server !== rec.server || existing.tool !== rec.tool) {
+            this.onLog?.(
+              'warn',
+              `Ignored conflicting MCP tool call update for ${redactSessionId(toolCallId)}: ` +
+                `kept ${existing.server}:${existing.tool}, rejected ${rec.server}:${rec.tool}`,
+            );
+          }
+        } else {
+          turn.observedMcpToolCalls.set(toolCallId, {
+            server: rec.server,
+            tool: rec.tool,
+          });
+        }
+      }
+
+      // Surface concise, redacted progress for native ACP tools inside a reasoning block
+      // without emitting DSH tool-call blocks or touching AgentTeams bridge handoffs.
+      const trackedMcp = toolCallId ? turn.observedMcpToolCalls.get(toolCallId) : undefined;
+      const isBridgeCall = rec?.server === MCP_BRIDGE_SERVER_NAME || trackedMcp?.server === MCP_BRIDGE_SERVER_NAME;
+      if (!isBridgeCall) {
+        const progressKey = toolCallId ?? (typeof update.title === 'string' ? update.title : 'tool');
+        const prev = turn.nativeToolProgress.get(progressKey);
+        const rawStatus = typeof update.status === 'string' && update.status.trim()
+          ? update.status.trim()
+          : (kind === 'tool_call' ? 'pending' : 'in_progress');
+        const rawTitle =
+          (typeof update.title === 'string' && update.title.trim()) ||
+          (typeof update.kind === 'string' && update.kind.trim()) ||
+          prev?.title ||
+          'tool';
+        const safeTitle = redactSensitiveText(rawTitle).replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
+        if (safeTitle && (!prev || prev.status !== rawStatus || prev.title !== safeTitle)) {
+          turn.nativeToolProgress.set(progressKey, { title: safeTitle, status: rawStatus });
+          const needsLeadingNewline =
+            turn.openBlockType === 'reasoning' &&
+            turn.openBlockText.length > 0 &&
+            !turn.openBlockText.endsWith('\n');
+          const line = `${needsLeadingNewline ? '\n' : ''}> [工具] ${formatNativeToolStatus(rawStatus)}：${safeTitle}\n`;
+          if (turn.openBlockType !== 'reasoning') {
+            this.closeOpenBlock(turn);
+            turn.openBlockIndex = turn.nextBlockIndex++;
+            turn.openBlockType = 'reasoning';
+            turn.openBlockText = '';
+            this.pushTurnChunk(turn, { type: 'block-start', index: turn.openBlockIndex, blockType: 'reasoning' });
+          }
+          turn.openBlockText += line;
+          this.pushTurnChunk(turn, { type: 'reasoning-delta', index: turn.openBlockIndex!, text: line });
+        }
       }
     }
   }

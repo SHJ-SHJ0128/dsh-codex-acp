@@ -48,7 +48,27 @@ declare module '@deepseek-ai/dsh-llm' {
     id?: string;
     name?: string;
     arguments?: string;
+    attachment?: ImageAttachmentRef;
+    offloaded?: true;
     [key: string]: unknown;
+  }
+  export interface ImageAttachmentRef {
+    attachmentId: string;
+    mediaType: string;
+    bytes: number;
+    width: number;
+    height: number;
+    name?: string;
+    [key: string]: unknown;
+  }
+  export interface StoredImageAttachment {
+    ref: ImageAttachmentRef;
+    data: Uint8Array;
+  }
+  export interface ImageBlock {
+    type: 'image';
+    attachment: ImageAttachmentRef;
+    offloaded?: true;
   }
   export interface Message {
     id?: string;

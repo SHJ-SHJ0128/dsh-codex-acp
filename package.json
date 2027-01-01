@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-acp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connect a locally signed-in OpenAI Codex CLI to DeepSeek Harness via @agentclientprotocol/codex-acp (no API key setup, DSH approval routing, AgentTeams MCP bridge, and full token usage reporting).",
   "displayName": "Codex ACP",
   "type": "module",
@@ -20,8 +20,15 @@
     "dsh-plugin",
     "dsh-bundle",
     "codex",
+    "codex-cli",
+    "openai",
+    "chatgpt",
+    "subscription",
     "acp",
-    "model-provider"
+    "model-provider",
+    "agent-teams",
+    "mcp",
+    "usage"
   ],
   "icon": "./icon.svg",
   "main": "./dist/index.js",
@@ -32,7 +39,7 @@
     "./icon": "./icon.svg"
   },
   "engines": {
-    "node": "^24.22.3 || >=26.13.1",
+    "node": "^22.19.0 || >=24.0.0",
     "dsh": ">=0.3.0-rc.4 <0.5.0-0"
   },
   "dsh": {

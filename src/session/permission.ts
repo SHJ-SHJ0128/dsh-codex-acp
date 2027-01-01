@@ -1,6 +1,6 @@
 import { AGENT_TEAMS_COORDINATION_TOOL_ALLOWLIST, MCP_BRIDGE_SERVER_NAME } from '../bridge/agent-teams-mcp-bridge.js';
 import type { AcpPermissionRequest, AcpPermissionResponse } from '../runtime/acp-client.js';
-import { redactSensitiveText } from '../runtime/redact.js';
+import { redactSensitiveText, sanitizeErrorMessage } from '../runtime/redact.js';
 
 export type DshApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
 
@@ -29,6 +29,7 @@ export interface PermissionContextInfo {
   signal?: AbortSignal;
   bridgeAllowedTools?: ReadonlySet<string>;
   getObservedMcpToolCall?: (toolCallId: string) => ObservedMcpToolCall | undefined;
+  consumeObservedMcpToolCall?: (toolCallId: string) => boolean;
 }
 
 export interface PermissionDecisionRecord {
@@ -124,8 +125,20 @@ export function verifyBridgeMcpHandoff(
   ) {
     return { verified: false };
   }
+  if (isRecord(request.toolCall?.rawInput)) {
+    const rawInput = request.toolCall.rawInput;
+    if (typeof rawInput.server === 'string' && rawInput.server !== observed.server) {
+      return { verified: false };
+    }
+    if (typeof rawInput.tool === 'string' && rawInput.tool !== observed.tool) {
+      return { verified: false };
+    }
+  }
   const allowOnceOpt = request.options?.find((opt) => opt.kind === 'allow_once');
   if (!allowOnceOpt) {
+    return { verified: false };
+  }
+  if (turnCtx.consumeObservedMcpToolCall && !turnCtx.consumeObservedMcpToolCall(toolCallId)) {
     return { verified: false };
   }
   return { verified: true, tool: observed.tool, allowOnceOptionId: allowOnceOpt.optionId };
@@ -244,6 +257,21 @@ export class DshApprovalPermissionHandler {
       });
 
       if (outcome === 'allowed-once') {
+        if (ac.signal.aborted || turnCtx.aborted) {
+          this.record({
+            timestamp: Date.now(),
+            acpSessionId: request.sessionId,
+            dshSessionId: turnCtx.dshSessionId,
+            toolName,
+            toolKind,
+            target,
+            decision: 'cancelled',
+            reason: timedOut
+              ? `Approval timed out after ${timeoutMs}ms (late allowed-once ignored)`
+              : 'Turn aborted before allowed-once could be honored (fail-closed)',
+          });
+          return { outcome: { outcome: 'cancelled' } };
+        }
         this.record({
           timestamp: Date.now(),
           acpSessionId: request.sessionId,
@@ -278,7 +306,7 @@ export class DshApprovalPermissionHandler {
         toolKind,
         target,
         decision: 'rejected',
-        reason: `DSH approval error (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+        reason: `DSH approval error (fail-closed): ${sanitizeErrorMessage(err)}`,
       });
       return pickRejectResponse(request);
     } finally {

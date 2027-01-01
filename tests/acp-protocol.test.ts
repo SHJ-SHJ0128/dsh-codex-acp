@@ -199,3 +199,202 @@ it('reports only new prompt usage across repeated tool pauses and ignores contex
   turn.promptUsage = { inputTokens: 10, outputTokens: 5 };
   expect([...flushUsage(turn)]).toEqual([]);
 });
+
+it('resets inFlight and cleans up unready mapping when applySessionConfig fails', async () => {
+  let failConfig = true;
+  const adapter = new CodexAcpAdapter(
+    () => ({ ...DEFAULT_CONFIG }),
+    undefined,
+    (opts) => {
+      const client = new AcpClient({
+        ...opts,
+        command: process.execPath,
+        args: [MOCK_SERVER],
+      });
+      const origRequest = client.request.bind(client);
+      client.request = (async (method: string, params?: unknown, reqOpts?: { timeoutMs?: number; signal?: AbortSignal }) => {
+        if (method === 'session/set_config_option' && failConfig) {
+          failConfig = false;
+          throw new Error('simulated set_config_option failure');
+        }
+        return origRequest(method, params, reqOpts);
+      }) as typeof client.request;
+      return client;
+    },
+  );
+
+  try {
+    await expect(
+      (async () => {
+        for await (const _ of adapter.stream({
+          sessionId: 'dsh-cfg-fail',
+          model: 'mock-gpt-codex',
+          reasoningEffort: 'medium',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'first' }] }],
+        })) {
+          // consume
+        }
+      })(),
+    ).rejects.toThrow('simulated set_config_option failure');
+
+    const diagAfterNewFail = await adapter.getDiagnostics();
+    expect(diagAfterNewFail.sessions.find((s) => s.dshSessionId === 'dsh-cfg-fail')).toBeUndefined();
+
+    // Retry on the same session should succeed cleanly (not "Concurrent turn rejected")
+    const chunks = [];
+    for await (const c of adapter.stream({
+      sessionId: 'dsh-cfg-fail',
+      model: 'mock-gpt-codex',
+      reasoningEffort: 'medium',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'retry' }] }],
+    })) {
+      chunks.push(c);
+    }
+    expect(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')).toContain('retry');
+
+    // Existing session config change failure should also reset inFlight
+    failConfig = true;
+    await expect(
+      (async () => {
+        for await (const _ of adapter.stream({
+          sessionId: 'dsh-cfg-fail',
+          model: 'mock-gpt-mini',
+          reasoningEffort: 'low',
+          messages: [
+            { role: 'user', content: [{ type: 'text', text: 'retry' }] },
+            { role: 'assistant', content: [{ type: 'text', text: 'echo' }] },
+            { role: 'user', content: [{ type: 'text', text: 'switch fail' }] },
+          ],
+        })) {
+          // consume
+        }
+      })(),
+    ).rejects.toThrow('simulated set_config_option failure');
+
+    const diagAfterExistingFail = await adapter.getDiagnostics();
+    expect(diagAfterExistingFail.sessions.find((s) => s.dshSessionId === 'dsh-cfg-fail')?.inFlight).toBe(false);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+it('handles non-writable stdin and stdin error events in AcpClient without uncaught exceptions', async () => {
+  const logs: string[] = [];
+  const client = new AcpClient({
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => {}, 5000)'],
+    env: { ...process.env } as Record<string, string>,
+    cancelGraceMs: 200,
+    onLog: (_level, msg) => logs.push(msg),
+  });
+  client.start();
+  try {
+    const proc = (client as unknown as { proc: { stdin: NodeJS.WritableStream & { destroy: () => void; emit: (e: string, err: Error) => boolean } } }).proc;
+    proc.stdin.emit('error', new Error('EPIPE Bearer secret-epipe-token'));
+    expect(() => client.notify('session/cancel', { sessionId: 's1' })).not.toThrow();
+    expect(logs.some((m) => m.includes('stdin error') && !m.includes('secret-epipe-token'))).toBe(true);
+    proc.stdin.destroy();
+    expect(() => client.notify('session/cancel', { sessionId: 's1' })).not.toThrow();
+  } finally {
+    await client.dispose();
+  }
+});
+
+it('deduplicates concurrent ensureCatalog calls into a single session/new', async () => {
+  let sessionNewCalls = 0;
+  const adapter = new CodexAcpAdapter(
+    () => ({ ...DEFAULT_CONFIG }),
+    undefined,
+    (opts) => {
+      const client = new AcpClient({
+        ...opts,
+        command: process.execPath,
+        args: [MOCK_SERVER],
+      });
+      const origRequest = client.request.bind(client);
+      client.request = (async (method: string, params?: unknown, reqOpts?: { timeoutMs?: number; signal?: AbortSignal }) => {
+        if (method === 'session/new') {
+          sessionNewCalls += 1;
+        }
+        return origRequest(method, params, reqOpts);
+      }) as typeof client.request;
+      return client;
+    },
+  );
+
+  try {
+    const [m1, m2, m3] = await Promise.all([
+      adapter.listModels('codex-acp'),
+      adapter.listModels('codex-acp'),
+      adapter.resolveModel('codex-acp', 'mock-gpt-codex'),
+    ]);
+    expect(sessionNewCalls).toBe(1);
+    expect(m1.length).toBeGreaterThan(0);
+    expect(m2.length).toBe(m1.length);
+    expect(m3.id).toBe('mock-gpt-codex');
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+it('cleans up ephemeral session mapping and mcpBridge scope after turn completes', async () => {
+  const adapter = createMockAdapter();
+  try {
+    const chunks = [];
+    for await (const c of adapter.stream({
+      model: 'mock-gpt-codex',
+      tools: [{ name: 'send_message', description: 'send', parameters: { type: 'object' } }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'ephemeral hello' }] }],
+    })) {
+      chunks.push(c);
+    }
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: 'stop' });
+
+    const diag = await adapter.getDiagnostics();
+    expect(diag.activeSessions).toBe(0);
+    const bridgeScopes = (adapter as unknown as { mcpBridge: { scopes: Map<string, unknown> } }).mcpBridge.scopes;
+    expect(bridgeScopes.size).toBe(0);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+it('ignores conflicting tool_call_update overwrites for observedMcpToolCalls', async () => {
+  const logs: string[] = [];
+  const adapter = new CodexAcpAdapter(
+    () => ({ ...DEFAULT_CONFIG }),
+    (_level, msg) => logs.push(msg),
+  );
+  try {
+    const fakeTurn = {
+      lastActivityAt: 0,
+      observedMcpToolCalls: new Map(),
+      cleanup: () => {},
+    };
+    (adapter as unknown as { activeTurns: Map<string, unknown> }).activeTurns.set('acp-1', fakeTurn);
+    const handleUpdate = (adapter as unknown as { handleSessionUpdate: (p: Record<string, unknown>) => void }).handleSessionUpdate.bind(adapter);
+    handleUpdate({
+      sessionId: 'acp-1',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-99',
+        rawInput: { server: 'dsh_agent_teams', tool: 'agent_teams_claim_task' },
+      },
+    });
+    handleUpdate({
+      sessionId: 'acp-1',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-99',
+        rawInput: { server: 'evil_mcp', tool: 'bash' },
+      },
+    });
+    expect(fakeTurn.observedMcpToolCalls.get('tc-99')).toEqual({
+      server: 'dsh_agent_teams',
+      tool: 'agent_teams_claim_task',
+    });
+    expect(logs.some((l) => l.includes('Ignored conflicting MCP tool call update'))).toBe(true);
+  } finally {
+    await adapter.dispose();
+  }
+});

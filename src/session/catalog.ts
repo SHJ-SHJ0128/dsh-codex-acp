@@ -8,6 +8,10 @@ export interface DiscoveredCatalog {
   fetchedAt: number;
 }
 
+export interface ParseCatalogOptions {
+  supportsImage?: boolean;
+}
+
 export interface AcpConfigOptionValue {
   value: string;
   name?: string;
@@ -57,9 +61,13 @@ function flattenConfigOptions(
   return flat;
 }
 
-export function parseCatalogFromSessionSetup(payload: AcpSessionSetupPayload): DiscoveredCatalog {
+export function parseCatalogFromSessionSetup(
+  payload: AcpSessionSetupPayload,
+  options: ParseCatalogOptions = {},
+): DiscoveredCatalog {
   const models: LlmModelInfo[] = [];
   const effortsByModel = new Map<string, { efforts: LlmReasoningEffortInfo[]; defaultEffort?: string }>();
+  const inputModalities: readonly ('text' | 'image')[] = options.supportsImage === true ? ['text', 'image'] : ['text'];
 
   const configOptions = Array.isArray(payload.configOptions) ? payload.configOptions : [];
   const modelOption = configOptions.find((opt) => opt.id === 'model' || opt.category === 'model');
@@ -83,7 +91,7 @@ export function parseCatalogFromSessionSetup(payload: AcpSessionSetupPayload): D
         id: opt.value,
         name: opt.name ?? opt.value,
         ...(opt.description ? { description: opt.description } : {}),
-        inputModalities: ['text'],
+        inputModalities,
       });
       if (parsedEfforts.length > 0) {
         effortsByModel.set(opt.value, { efforts: parsedEfforts, defaultEffort });
@@ -101,7 +109,7 @@ export function parseCatalogFromSessionSetup(payload: AcpSessionSetupPayload): D
         id,
         name: m.name ?? id,
         ...(m.description ? { description: m.description } : {}),
-        inputModalities: ['text'],
+        inputModalities,
       });
       if (Array.isArray(m.supportedReasoningEfforts) && m.supportedReasoningEfforts.length > 0) {
         const efforts = m.supportedReasoningEfforts

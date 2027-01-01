@@ -11,7 +11,7 @@ import {
   resolveExecutablePath,
   resolveLaunchSpec,
 } from '../src/runtime/binary-probe.js';
-import { buildSanitizedEnv, DEFAULT_PATH, redactSensitiveText } from '../src/runtime/redact.js';
+import { buildSanitizedEnv, DEFAULT_PATH, redactSensitiveText, sanitizeErrorMessage } from '../src/runtime/redact.js';
 import { parseCatalogFromSessionSetup } from '../src/session/catalog.js';
 
 describe('redact & sanitized env', () => {
@@ -22,6 +22,69 @@ describe('redact & sanitized env', () => {
     expect(out).not.toContain('sk-proj-1234567890abcdef');
     expect(out).not.toContain('secret123');
     expect(out).toContain('[REDACTED]');
+  });
+
+  it('redacts extended credential formats with low false positives', () => {
+    const ghToken = 'ghp_1234567890abcdef1234567890abcdef1234';
+    const awsKey = 'AKIAIOSFODNN7EXAMPLE';
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+    const raw = [
+      'x-api-key: xkey-secret-value-99',
+      'x-api-key=xkey-eq-secret-100',
+      'Cookie: session_id=supersecret; theme=dark',
+      'password=my-db-pass',
+      'secret="foo bar baz"',
+      "token='a b c'",
+      'https://example.test/api?token=urltok123&api_key=urlkey456&page=2',
+      'token: unquoted-secret-789',
+      `gh=${ghToken}`,
+      `aws=${awsKey}`,
+      `jwt=${jwt}`,
+      // Low false-positive prose/fields
+      'max_tokens: 4096, tokens: 120, tokenizer=cl100k_base, page=2',
+    ].join('\n');
+
+    const out = redactSensitiveText(raw);
+    expect(out).not.toContain('xkey-secret-value-99');
+    expect(out).not.toContain('xkey-eq-secret-100');
+    expect(out).not.toContain('supersecret');
+    expect(out).not.toContain('my-db-pass');
+    expect(out).not.toContain('foo bar baz');
+    expect(out).not.toContain('a b c');
+    expect(out).toContain('secret="[REDACTED]"');
+    expect(out).toContain("token='[REDACTED]'");
+    expect(out).not.toContain('urltok123');
+    expect(out).not.toContain('urlkey456');
+    expect(out).not.toContain('unquoted-secret-789');
+    expect(out).not.toContain(ghToken);
+    expect(out).not.toContain(awsKey);
+    expect(out).not.toContain(jwt);
+    expect(out).toContain('[REDACTED_JWT]');
+    expect(out).toContain('max_tokens: 4096');
+    expect(out).toContain('tokens: 120');
+    expect(out).toContain('tokenizer=cl100k_base');
+    expect(out).toContain('page=2');
+  });
+
+  it('redacts and truncates error messages via sanitizeErrorMessage', () => {
+    const err = new Error(`Bearer super-secret-token ${'x'.repeat(200)}`);
+    const sanitized = sanitizeErrorMessage(err, 60);
+    expect(sanitized).not.toContain('super-secret-token');
+    expect(sanitized).toContain('[REDACTED]');
+    expect(sanitized.endsWith('...(truncated)')).toBe(true);
+  });
+
+  it('rejects explicit paths that are directories or non-executable files', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-codex-acp-explicit-'));
+    try {
+      expect(() => resolveExecutablePath(dir, 'codexPath')).toThrow('not a regular file');
+      const nonExec = join(dir, 'codex-noexec');
+      writeFileSync(nonExec, '#!/bin/sh\necho ok\n', 'utf8');
+      chmodSync(nonExec, 0o644);
+      expect(() => resolveExecutablePath(nonExec, 'codexPath')).toThrow('not executable');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('builds minimal env with CODEX_PATH, INITIAL_AGENT_MODE, and NO_BROWSER', () => {

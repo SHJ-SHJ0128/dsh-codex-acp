@@ -1,6 +1,17 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createRequire } from 'node:module';
 import type { ToolSchema } from '@deepseek-ai/dsh-llm';
+
+const require = createRequire(import.meta.url);
+const PKG_VERSION: string = (() => {
+  try {
+    const pkg = require('../../package.json') as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
 
 /**
  * Strict allowlist of DSH coordination tools exposed to Codex ACP members.
@@ -42,19 +53,92 @@ interface ScopeState {
   onToolCall?: (call: ParkedToolCall) => void;
 }
 
-function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+const MAX_JSON_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
+const JSON_BODY_TIMEOUT_MS = 15_000;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+class HttpBodyError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly rpcCode: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HttpBodyError';
+  }
+}
+
+function isAllowedOrigin(originHeader: string | string[] | undefined): boolean {
+  if (originHeader === undefined) return true;
+  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_JSON_BODY_BYTES,
+  timeoutMs = JSON_BODY_TIMEOUT_MS,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => chunks.push(c));
-    req.once('end', () => {
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      // Drain remaining payload without buffering so the HTTP error response can flush cleanly.
+      req.resume();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new HttpBodyError(408, -32000, `Request body timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const onData = (c: Buffer) => {
+      totalBytes += c.length;
+      if (totalBytes > maxBytes) {
+        fail(new HttpBodyError(413, -32000, `Request body exceeds limit of ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(c);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       try {
         const text = Buffer.concat(chunks).toString('utf8').trim();
         resolve(text ? (JSON.parse(text) as Record<string, unknown>) : {});
       } catch (err) {
         reject(err);
       }
-    });
-    req.once('error', reject);
+    };
+
+    const onError = (err: Error) => {
+      fail(err);
+    };
+
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('error', onError);
   });
 }
 
@@ -168,156 +252,201 @@ export class AgentTeamsMcpBridge {
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method !== 'POST') {
-      res.writeHead(405, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
-      return;
-    }
-
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    const match = /^\/mcp\/([^/]+)$/.exec(url.pathname);
-    if (!match) {
-      res.writeHead(404);
-      res.end();
-      return;
-    }
-
-    const dshSessionId = decodeURIComponent(match[1]);
-    const scope = this.scopes.get(dshSessionId);
-    const auth = req.headers.authorization ?? '';
-    const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
-
-    if (!scope || !token || !tokensEqual(token, scope.token)) {
-      res.writeHead(401, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Unauthorized' }));
-      return;
-    }
-
-    let body: Record<string, unknown>;
     try {
-      body = await readJsonBody(req);
-    } catch {
-      res.writeHead(400, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null }));
-      return;
-    }
+      if (req.method !== 'POST') {
+        res.writeHead(405, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+      }
 
-    const id = body.id;
-    const method = body.method;
-    const params = (body.params && typeof body.params === 'object' ? body.params : {}) as Record<string, unknown>;
+      if (!isAllowedOrigin(req.headers.origin)) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Forbidden origin' }));
+        return;
+      }
 
-    if (method === 'notifications/initialized' || id === undefined) {
-      res.writeHead(202);
-      res.end();
-      return;
-    }
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const match = /^\/mcp\/([^/]+)$/.exec(url.pathname);
+      if (!match) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not Found' }));
+        return;
+      }
 
-    if (method === 'initialize') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            protocolVersion: '2025-06-18',
-            capabilities: { tools: {} },
-            serverInfo: { name: MCP_BRIDGE_SERVER_NAME, version: '0.1.0' },
-          },
-        }),
-      );
-      return;
-    }
+      let dshSessionId: string;
+      try {
+        dshSessionId = decodeURIComponent(match[1]);
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Malformed URL encoding' }));
+        return;
+      }
 
-    if (method === 'ping') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: {} }));
-      return;
-    }
+      const scope = this.scopes.get(dshSessionId);
+      const auth = req.headers.authorization ?? '';
+      const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
 
-    if (method === 'tools/list') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            tools: scope.tools.map((t) => ({
-              name: t.name,
-              description: t.description,
-              inputSchema: t.parameters,
-            })),
-          },
-        }),
-      );
-      return;
-    }
+      if (!scope || !token || !tokensEqual(token, scope.token)) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
 
-    if (method === 'tools/call') {
-      const toolName = typeof params.name === 'string' ? params.name : '';
-      const allowed = scope.tools.find((t) => t.name === toolName);
-      if (!allowed) {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        if (err instanceof HttpBodyError) {
+          res.once('finish', () => req.destroy());
+          res.writeHead(err.statusCode, { 'content-type': 'application/json', connection: 'close' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: err.rpcCode, message: err.message }, id: null }));
+          return;
+        }
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null }));
+        return;
+      }
+
+      const id = body.id;
+      const method = body.method;
+      const params = (body.params && typeof body.params === 'object' ? body.params : {}) as Record<string, unknown>;
+
+      if (method === 'notifications/initialized' || id === undefined) {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+
+      if (method === 'initialize') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
             jsonrpc: '2.0',
             id,
             result: {
-              isError: true,
-              content: [{ type: 'text', text: `Tool "${toolName}" is not permitted on ${MCP_BRIDGE_SERVER_NAME}` }],
+              protocolVersion: '2025-06-18',
+              capabilities: { tools: {} },
+              serverInfo: { name: MCP_BRIDGE_SERVER_NAME, version: PKG_VERSION },
             },
           }),
         );
         return;
       }
 
-      const callId = `dsh-mcp-${this.callSeq++}`;
-      const argumentsJson = JSON.stringify(params.arguments ?? {});
+      if (method === 'ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id, result: {} }));
+        return;
+      }
 
-      await new Promise<void>((done) => {
-        const parked: ParkedToolCall = {
-          callId,
-          toolName,
-          argumentsJson,
-          resolve: (resultText, isError = false) => {
-            if (!res.writableEnded && !res.destroyed) {
-              res.writeHead(200, { 'content-type': 'application/json' });
-              res.end(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  id,
-                  result: {
-                    isError,
-                    content: [{ type: 'text', text: resultText }],
-                  },
-                }),
-              );
-            }
+      if (method === 'tools/list') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              tools: scope.tools.map((t) => ({
+                name: t.name,
+                description: t.description,
+                inputSchema: t.parameters,
+              })),
+            },
+          }),
+        );
+        return;
+      }
+
+      if (method === 'tools/call') {
+        const toolName = typeof params.name === 'string' ? params.name : '';
+        const allowed = scope.tools.find((t) => t.name === toolName);
+        if (!allowed) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: `Tool "${toolName}" is not permitted on ${MCP_BRIDGE_SERVER_NAME}` }],
+              },
+            }),
+          );
+          return;
+        }
+
+        const callId = `dsh-mcp-${this.callSeq++}`;
+        const argumentsJson = JSON.stringify(params.arguments ?? {});
+
+        await new Promise<void>((done) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            res.off('close', onClose);
             done();
-          },
-          reject: (err) => {
-            if (!res.writableEnded && !res.destroyed) {
-              res.writeHead(200, { 'content-type': 'application/json' });
-              res.end(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  id,
-                  result: {
-                    isError: true,
-                    content: [{ type: 'text', text: err.message }],
-                  },
-                }),
-              );
+          };
+          const onClose = () => {
+            // Only treat close as client disconnect when the response did not finish normally.
+            if (!res.writableEnded) {
+              scope.parked.delete(callId);
             }
-            done();
-          },
-        };
-        scope.parked.set(callId, parked);
-        scope.onToolCall?.(parked);
-      });
-      return;
+            finish();
+          };
+          res.once('close', onClose);
+
+          const parked: ParkedToolCall = {
+            callId,
+            toolName,
+            argumentsJson,
+            resolve: (resultText, isError = false) => {
+              if (!res.writableEnded && !res.destroyed) {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id,
+                    result: {
+                      isError,
+                      content: [{ type: 'text', text: resultText }],
+                    },
+                  }),
+                );
+              }
+              finish();
+            },
+            reject: (err) => {
+              if (!res.writableEnded && !res.destroyed) {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id,
+                    result: {
+                      isError: true,
+                      content: [{ type: 'text', text: err.message }],
+                    },
+                  }),
+                );
+              }
+              finish();
+            },
+          };
+          scope.parked.set(callId, parked);
+          scope.onToolCall?.(parked);
+        });
+        return;
+      }
+
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${String(method)}` } }));
+    } catch {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Internal Server Error' }));
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
     }
-
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${String(method)}` } }));
   }
 }

@@ -3,7 +3,7 @@ import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync
 import { createRequire } from 'node:module';
 import { delimiter, dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { DEFAULT_PATH, redactSensitiveText } from './redact.js';
+import { DEFAULT_PATH, redactSensitiveText, sanitizeErrorMessage } from './redact.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -18,7 +18,10 @@ export interface BinaryProbeResult {
   realPath: string;
   version: string | null;
   rawVersionOutput: string;
+  source?: BinarySource;
 }
+
+export type BinarySource = 'custom' | 'default' | 'path' | 'bundled';
 
 export interface ProbeExecutableOptions {
   fallbackBinaryName?: string;
@@ -120,24 +123,38 @@ export function resolveBundledBinaryPath(
   }
 }
 
-export function resolveExecutablePath(
+function resolveExecutableWithSource(
   configuredPath: string,
   label: string,
   options?: ProbeExecutableOptions,
-): string {
+): { path: string; source: BinarySource } {
   if (!isAbsolute(configuredPath)) {
     throw new Error(`${label} must be an absolute path (got: ${configuredPath})`);
   }
+  const isDefaultPath = options?.defaultPath !== undefined && configuredPath === options.defaultPath;
   if (existsSync(configuredPath)) {
-    return configuredPath;
+    let stat;
+    try {
+      stat = statSync(configuredPath);
+    } catch {
+      throw new Error(`${label} cannot be accessed at path: ${configuredPath}`);
+    }
+    if (!stat.isFile()) {
+      throw new Error(`${label} path is not a regular file: ${configuredPath}`);
+    }
+    try {
+      accessSync(configuredPath, constants.X_OK);
+    } catch {
+      throw new Error(`${label} is not executable: ${configuredPath}`);
+    }
+    return { path: configuredPath, source: isDefaultPath ? 'default' : 'custom' };
   }
 
   const fallbackBinaryName = options?.fallbackBinaryName;
-  const isDefaultPath = options?.defaultPath !== undefined && configuredPath === options.defaultPath;
   if (fallbackBinaryName && isDefaultPath) {
     const found = findExecutableInPath(fallbackBinaryName, options?.pathEnv);
     if (found) {
-      return found;
+      return { path: found, source: 'path' };
     }
     if (options?.bundledPackage) {
       const bundled = resolveBundledBinaryPath(
@@ -146,7 +163,7 @@ export function resolveExecutablePath(
         options.bundledThroughPackage,
       );
       if (bundled) {
-        return bundled;
+        return { path: bundled, source: 'bundled' };
       }
     }
     throw new Error(
@@ -155,6 +172,14 @@ export function resolveExecutablePath(
   }
 
   throw new Error(`${label} does not exist at path: ${configuredPath}`);
+}
+
+export function resolveExecutablePath(
+  configuredPath: string,
+  label: string,
+  options?: ProbeExecutableOptions,
+): string {
+  return resolveExecutableWithSource(configuredPath, label, options).path;
 }
 
 export function resolveLaunchSpec(
@@ -214,7 +239,7 @@ export async function probeExecutable(
   label: string,
   options?: ProbeExecutableOptions,
 ): Promise<BinaryProbeResult> {
-  const resolvedPath = resolveExecutablePath(configuredPath, label, options);
+  const { path: resolvedPath, source } = resolveExecutableWithSource(configuredPath, label, options);
   const realPath = realpathSync(resolvedPath);
   const effectivePath = options?.pathEnv ?? process.env.PATH ?? DEFAULT_PATH;
   const launchSpec = resolveLaunchSpec(realPath, ['--version'], {
@@ -248,7 +273,7 @@ export async function probeExecutable(
     const killed = Boolean(e?.killed);
     const outText = formatDiagOutput(e?.stdout);
     const errText = formatDiagOutput(e?.stderr);
-    const reason = killed ? `timed out after ${timeoutMs}ms` : redactSensitiveText(e?.message ?? String(err));
+    const reason = killed ? `timed out after ${timeoutMs}ms` : sanitizeErrorMessage(e?.message ?? err, MAX_DIAG_OUTPUT_CHARS);
     throw new Error(
       `Failed to probe ${label} "${realPath}" ` +
         `(isNodeScript=${launchSpec.isNodeScript}, usedElectronRunAsNode=${launchSpec.usedElectronRunAsNode}, ` +
@@ -264,6 +289,7 @@ export async function probeExecutable(
     realPath,
     version: parsed ? parsed.join('.') : null,
     rawVersionOutput,
+    source,
   };
 }
 
@@ -277,7 +303,9 @@ export async function probeCodexBinary(
     ...options,
   });
   if (!result.version) {
-    const detail = result.rawVersionOutput || '(empty output)';
+    const detail = result.rawVersionOutput
+      ? sanitizeErrorMessage(result.rawVersionOutput, MAX_DIAG_OUTPUT_CHARS)
+      : '(empty output)';
     throw new Error(`Unable to parse Codex CLI version from "${codexPath}": ${detail}`);
   }
   const parsed = parseSemver(result.version)!;
